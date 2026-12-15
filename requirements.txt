@@ -1,0 +1,14 @@
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+sqlalchemy
+pandas
+pdfplumber
+pikepdf
+rapidfuzz
+apscheduler
+pytest
+httpx
+reportlab
+python-multipart
