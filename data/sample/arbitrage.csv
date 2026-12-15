@@ -1,0 +1,10 @@
+ 
+amc,scheme_name,isin,scheme_code,nav,nav_date
+Demo AMC One,Demo Arbitrage Fund - Direct Growth,INF000ARB001,800001,11.2300,2026-12-12
+Demo AMC One,Demo Arbitrage Fund - Regular Growth,INF000ARB002,800002,10.8500,2026-12-12
+Demo AMC Two,Demo Arbitrage Fund - Direct Growth,INF000ARB003,800003,12.4500,2026-12-12
+Demo AMC Two,Demo Liquid Arbitrage Fund,INF000ARB004,800004,10.1200,2026-12-12
+Demo AMC Three,Demo Equity Arbitrage Fund,INF000ARB005,800005,13.5600,2026-12-12
+Demo AMC Three,Demo Arbitrage Fund - Growth,INF000ARB006,800006,11.7800,2026-12-12
+Demo AMC Four,Demo Hybrid Arbitrage Fund,INF000ARB007,800007,14.2300,2026-12-12
+Demo AMC Five,Demo Arbitrage Opportunities Fund,INF000ARB008,800008,15.6700,2026-12-12
