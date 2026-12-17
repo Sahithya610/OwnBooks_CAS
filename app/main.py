@@ -8,6 +8,8 @@ from app.extraction.cas_parser import parse_cas_text
 from app.extraction.cas_validator import validate_cas
 from app.services.fund_matcher import match_funds
 
+from app.services.transaction_analyzer import analyze_transactions
+
 app = FastAPI(title="OwnBooks CAS Microservice")
 
 
@@ -63,13 +65,17 @@ async def upload_cas(file: UploadFile = File(...)):
         # 6. Match funds using ISIN
         matching_result = match_funds(cas_data)
 
-        # 7. Return complete response
+        # 7. Transaction analysis
+        transaction_analysis = analyze_transactions(cas_data)
+
+        # 8. Return complete response
         return {
             "filename": file.filename,
             "cas_data": cas_data,
             "errors": errors,
             "is_valid": len(errors) == 0,
-            "matching_result": matching_result
+            "matching_result": matching_result,
+            "transaction_analysis": transaction_analysis
         }
 
     finally:
