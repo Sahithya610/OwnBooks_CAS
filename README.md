@@ -44,6 +44,71 @@ curl -X POST http://127.0.0.1:8000/reports/upload \
 
 Omit the password field for unencrypted PDFs. Passwords are passed to the PDF reader and are not included in the JSON response. The response includes `cas_data`, validation `errors`, `is_valid`, `matching_result`, `transaction_analysis`, and `switch_analysis`. When validation fails, the three downstream result fields are `null`. PDF, password, and parse errors return HTTP 400 with a descriptive `detail`.
 
+### Fund matcher input and output
+
+`match_funds(cas_data, reference_data=None)` accepts CAS data with a `schemes` list. Each scheme contains its original CAS fields, including an optional `isin`, `folio`, and a finite positive `nav`. `reference_data` is an optional list of records with string `isin` and finite positive `nav` fields. Passing `None` loads `data/sample/arbitrage.csv`; passing an empty list explicitly supplies no reference records.
+
+Matching uses exact normalized ISINs (trimmed, uppercase). A matched record includes `match_method: "ISIN"`, `match_status: "MATCHED"`, the original scheme in `cas_scheme`, its reference record, and the existing signed NAV difference. Unmatched entries retain the original CAS scheme fields and add `match_status: "UNMATCHED"` plus one of these `match_reason` codes:
+
+- `missing_isin`: the CAS holding has no ISIN.
+- `isin_not_found`: the ISIN is not present in a nonempty reference index.
+- `empty_reference_data`: an ISIN is present but the supplied reference list is empty.
+
+These outcomes mean the holding could not be matched to the current reference data; they do not establish that it is a non-arbitrage fund. Repeated ISINs in different folios remain separate CAS holdings. Results retain `matched`, `unmatched`, `total_schemes`, `matched_count`, and `unmatched_count`, where the two counts sum to the total.
+
+Example result for one matched and one unmatched holding:
+
+```json
+{
+  "matched": [
+    {
+      "match_method": "ISIN",
+      "match_status": "MATCHED",
+      "cas_scheme": {
+        "scheme_name": "Demo Arbitrage Fund - Direct Growth",
+        "folio": "FOL-1001",
+        "isin": "INF000ARB001",
+        "opening_units": null,
+        "closing_units": 10.0,
+        "nav": 11.5,
+        "valuation": 115.0,
+        "transactions": []
+      },
+      "reference_fund": {
+        "amc": "Demo AMC One",
+        "scheme_name": "Demo Arbitrage Fund - Direct Growth",
+        "isin": "INF000ARB001",
+        "scheme_code": "800001",
+        "nav": 11.23,
+        "nav_date": "2026-12-12"
+      },
+      "nav_comparison": {
+        "cas_nav": 11.5,
+        "reference_nav": 11.23,
+        "difference": 0.27
+      }
+    }
+  ],
+  "unmatched": [
+    {
+      "scheme_name": "Example Fund",
+      "folio": "FOL-2002",
+      "isin": "INF000UNKNOWN",
+      "opening_units": null,
+      "closing_units": 2.0,
+      "nav": 10.0,
+      "valuation": 20.0,
+      "transactions": [],
+      "match_status": "UNMATCHED",
+      "match_reason": "isin_not_found"
+    }
+  ],
+  "total_schemes": 2,
+  "matched_count": 1,
+  "unmatched_count": 1
+}
+```
+
 ## Tests
 
 Install dependencies into the project virtual environment, then run:
