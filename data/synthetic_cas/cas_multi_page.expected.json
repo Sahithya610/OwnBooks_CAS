@@ -1,0 +1,492 @@
+{
+  "investor": {
+    "name": "Avery Example",
+    "pan": "ABCDE1234F"
+  },
+  "layout_family": "compact",
+  "parser_support": "supported",
+  "scanned": false,
+  "scheme_count": 6,
+  "schemes": [
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 135,
+      "folio": "FOL10100",
+      "isin": "INF000CDF100",
+      "nav": 125.5,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF100",
+      "scheme_name": "Cedar Synthetic Scheme 1",
+      "transaction_count": 38,
+      "transaction_units": 135,
+      "transactions": [
+        {
+          "amount": 10000,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": -2000,
+          "date": "2026-05-15",
+          "nav": 100,
+          "type": "Redemption",
+          "units": -20
+        },
+        {
+          "amount": 2000,
+          "date": "2026-06-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 20
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-02",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-03",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-04",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-05",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-06",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-07",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-08",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-09",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-10",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-11",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-12",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-13",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-14",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-15",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-16",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-17",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-18",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-19",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-20",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-21",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-22",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-23",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-24",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-25",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-26",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-27",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-28",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-29",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-04-30",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-05-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-05-02",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-05-03",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-05-04",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        },
+        {
+          "amount": 100,
+          "date": "2026-05-05",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 1
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 16942.5
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 200,
+      "folio": "FOL10101",
+      "isin": "INF000CDF101",
+      "nav": 85,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF101",
+      "scheme_name": "Cedar Synthetic Scheme 2",
+      "transaction_count": 3,
+      "transaction_units": 200,
+      "transactions": [
+        {
+          "amount": 8000,
+          "date": "2026-04-02",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": 4000,
+          "date": "2026-05-12",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        },
+        {
+          "amount": 4000,
+          "date": "2026-06-01",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 17000
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 100,
+      "folio": "FOL10102",
+      "isin": "INF000CDF102",
+      "nav": 125.5,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF102",
+      "scheme_name": "Cedar Synthetic Scheme 3",
+      "transaction_count": 3,
+      "transaction_units": 100,
+      "transactions": [
+        {
+          "amount": 10000,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": -2000,
+          "date": "2026-05-15",
+          "nav": 100,
+          "type": "Redemption",
+          "units": -20
+        },
+        {
+          "amount": 2000,
+          "date": "2026-06-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 20
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 12550.0
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 200,
+      "folio": "FOL10103",
+      "isin": "INF000CDF103",
+      "nav": 85,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF103",
+      "scheme_name": "Cedar Synthetic Scheme 4",
+      "transaction_count": 3,
+      "transaction_units": 200,
+      "transactions": [
+        {
+          "amount": 8000,
+          "date": "2026-04-02",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": 4000,
+          "date": "2026-05-12",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        },
+        {
+          "amount": 4000,
+          "date": "2026-06-01",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 17000
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 100,
+      "folio": "FOL10104",
+      "isin": "INF000CDF104",
+      "nav": 125.5,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF104",
+      "scheme_name": "Cedar Synthetic Scheme 5",
+      "transaction_count": 3,
+      "transaction_units": 100,
+      "transactions": [
+        {
+          "amount": 10000,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": -2000,
+          "date": "2026-05-15",
+          "nav": 100,
+          "type": "Redemption",
+          "units": -20
+        },
+        {
+          "amount": 2000,
+          "date": "2026-06-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 20
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 12550.0
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 200,
+      "folio": "FOL10105",
+      "isin": "INF000CDF105",
+      "nav": 85,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF105",
+      "scheme_name": "Cedar Synthetic Scheme 6",
+      "transaction_count": 3,
+      "transaction_units": 200,
+      "transactions": [
+        {
+          "amount": 8000,
+          "date": "2026-04-02",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": 4000,
+          "date": "2026-05-12",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        },
+        {
+          "amount": 4000,
+          "date": "2026-06-01",
+          "nav": 80,
+          "type": "Purchase",
+          "units": 50
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 17000
+    }
+  ],
+  "statement_period": {
+    "end": "2026-06-30",
+    "start": "2026-04-01"
+  },
+  "transaction_count": 53,
+  "validation_errors": [],
+  "validation_status": "valid"
+}
