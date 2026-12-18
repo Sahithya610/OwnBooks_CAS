@@ -11,7 +11,11 @@ from app.extraction.pdf_reader import (
 )
 from app.extraction.cas_parser import parse_cas_text
 from app.extraction.cas_validator import validate_cas
-from app.services.fund_matcher import match_funds
+from app.services.fund_matcher import (
+    InvalidCASDataError,
+    ReferenceDataError,
+    match_funds,
+)
 
 from app.services.transaction_analyzer import analyze_transactions
 
@@ -86,7 +90,23 @@ async def upload_cas(file: UploadFile = File(...), password: str | None = Form(d
             switch_analysis = None
         else:
             # 6. Match funds using ISIN
-            matching_result = match_funds(cas_data)
+            try:
+                matching_result = match_funds(cas_data)
+            except ReferenceDataError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Fund reference data is unavailable or invalid",
+                ) from exc
+            except InvalidCASDataError as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail="CAS data is invalid for fund matching",
+                ) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Fund matching could not be completed",
+                ) from exc
 
             # 7. Transaction analysis
             transaction_analysis = analyze_transactions(cas_data)

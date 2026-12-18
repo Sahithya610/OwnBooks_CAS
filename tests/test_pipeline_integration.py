@@ -104,8 +104,20 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert result["transaction_analysis"]["total_current_value"] == pytest.approx(current_value)
 
     matching = result["matching_result"]
+    assert set(matching) == {
+        "matched", "unmatched", "total_schemes", "matched_count", "unmatched_count"
+    }
     assert matching["matched_count"] + matching["unmatched_count"] == expected["scheme_count"]
     assert matching["total_schemes"] == expected["scheme_count"]
+    assert all(
+        row["match_method"] == "ISIN" and row["match_status"] == "MATCHED"
+        for row in matching["matched"]
+    )
+    assert all(
+        row["match_status"] == "UNMATCHED"
+        and row["match_reason"] in {"missing_isin", "isin_not_found", "empty_reference_data"}
+        for row in matching["unmatched"]
+    )
     switch = result["switch_analysis"]
     assert len(switch["candidates"]) == matching["unmatched_count"]
     assert switch["total_potential_value"] == pytest.approx(
