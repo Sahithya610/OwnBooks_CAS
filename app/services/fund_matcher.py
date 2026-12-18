@@ -1,9 +1,18 @@
 
 import csv
+import math
 from pathlib import Path
 
-
 def match_funds(cas_data):
+
+    if not cas_data.get("schemes"):
+        return {
+            "matched": [],
+            "unmatched": [],
+            "total_schemes": 0,
+            "matched_count": 0,
+            "unmatched_count": 0,
+        }
 
     csv_path = (
         Path(__file__).resolve().parents[2]
@@ -18,54 +27,79 @@ def match_funds(cas_data):
     funds = []
 
     with open(csv_path, "r", newline="", encoding="utf-8-sig") as file:
-        # Ignore empty lines before DictReader chooses its header row.
+
         reader = csv.DictReader(line for line in file if line.strip())
+
         if not reader.fieldnames:
             raise ValueError(f"CSV has no header row: {csv_path}")
 
-        # Normalize headers before DictReader uses them as row keys. This also
-        # handles a BOM, surrounding whitespace, and case differences.
         normalized_headers = [
             (header or "").strip().lower().lstrip("\ufeff")
             for header in reader.fieldnames
         ]
+
         if len(set(normalized_headers)) != len(normalized_headers):
-            raise ValueError(f"CSV contains duplicate headers after normalization: {csv_path}")
+            raise ValueError(
+                f"CSV contains duplicate headers after normalization: {csv_path}"
+            )
+
         missing_headers = {"isin", "nav"} - set(normalized_headers)
+
         if missing_headers:
             raise ValueError(
                 f"CSV is missing required column(s): {', '.join(sorted(missing_headers))}"
             )
+
         reader.fieldnames = normalized_headers
 
         for line_number, row in enumerate(reader, start=2):
-            # DictReader stores surplus fields under the None key and missing
-            # fields as None values; neither should become a silent mismatch.
+
             if None in row or any(value is None for value in row.values()):
-                raise ValueError(f"Malformed CSV row at line {line_number}: incorrect number of columns")
+                raise ValueError(
+                    f"Malformed CSV row at line {line_number}: incorrect number of columns"
+                )
 
             cleaned_row = {
                 key: value.strip() if isinstance(value, str) else ""
                 for key, value in row.items()
             }
+
             isin = cleaned_row.get("isin", "").upper()
+
             if not isin:
-                raise ValueError(f"CSV row at line {line_number} has an empty ISIN")
+                raise ValueError(
+                    f"CSV row at line {line_number} has an empty ISIN"
+                )
+
             try:
-                float(cleaned_row.get("nav", ""))
+                nav = float(cleaned_row.get("nav", ""))
+
+                if not math.isfinite(nav) or nav <= 0:
+                    raise ValueError
+
             except ValueError as exc:
-                raise ValueError(f"CSV row at line {line_number} has an invalid NAV") from exc
+                raise ValueError(
+                    f"CSV row at line {line_number} has an invalid NAV"
+                ) from exc
+
             cleaned_row["isin"] = isin
+            cleaned_row["nav"] = nav
+
             funds.append(cleaned_row)
 
     if not funds:
         raise ValueError(f"CSV contains no valid fund records: {csv_path}")
 
-    # Create ISIN lookup
-    fund_lookup = {
-        fund["isin"].upper(): fund
-        for fund in funds
-    }
+    # Create ISIN lookup and detect duplicates
+    fund_lookup = {}
+
+    for fund in funds:
+        isin = fund["isin"]
+
+        if isin in fund_lookup:
+            raise ValueError(f"Duplicate ISIN found: {isin}")
+
+        fund_lookup[isin] = fund
 
     matched = []
     unmatched = []
@@ -78,8 +112,18 @@ def match_funds(cas_data):
 
             reference_fund = fund_lookup[isin]
 
-            cas_nav = float(scheme["nav"])
-            reference_nav = float(reference_fund["nav"])
+            try:
+                cas_nav = float(scheme["nav"])
+
+                if not math.isfinite(cas_nav) or cas_nav <= 0:
+                    raise ValueError
+
+            except (ValueError, TypeError, KeyError) as exc:
+                raise ValueError(
+                    f"Invalid CAS NAV for scheme: {scheme.get('scheme_name', 'Unknown')}"
+                ) from exc
+
+            reference_nav = reference_fund["nav"]
 
             matched.append({
                 "cas_scheme": scheme,

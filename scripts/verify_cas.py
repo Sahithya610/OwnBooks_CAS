@@ -1,15 +1,20 @@
-import pdfplumber
+"""Compare concise extraction summaries for representative synthetic PDFs."""
 
-pdf_files = [
-    "cas_demo.pdf",
-    "cas_missing_isin.pdf",
-    "cas_duplicate_transaction.pdf"
-]
+from pathlib import Path
 
-for file in pdf_files:
-    print(f"\nChecking: {file}")
+from app.extraction.pdf_reader import extract_text_from_pdf
 
-    with pdfplumber.open(file) as pdf:
-        for page in pdf.pages:
-            text = page.extract_text()
-            print(text)
+
+FIXTURE_DIR = Path(__file__).resolve().parents[1] / "data" / "synthetic_cas"
+FIXTURES = ("cas_demo.pdf", "cas_missing_isin.pdf", "cas_duplicate_transaction.pdf")
+
+
+def main():
+    for filename in FIXTURES:
+        pdf_path = FIXTURE_DIR / filename
+        text = extract_text_from_pdf(pdf_path)
+        print(f"{filename}: extracted {len(text)} characters")
+
+
+if __name__ == "__main__":
+    main()
