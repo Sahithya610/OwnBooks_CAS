@@ -1,0 +1,18 @@
+{
+  "investor": {
+    "name": "Avery Example",
+    "pan": "ABCDE1234F"
+  },
+  "layout_family": "structured",
+  "parser_support": "supported",
+  "scanned": false,
+  "scheme_count": 0,
+  "schemes": [],
+  "statement_period": {
+    "end": "2026-06-30",
+    "start": "2026-04-01"
+  },
+  "transaction_count": 0,
+  "validation_errors": [],
+  "validation_status": "valid"
+}

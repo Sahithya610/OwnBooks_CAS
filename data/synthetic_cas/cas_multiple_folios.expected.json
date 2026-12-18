@@ -1,0 +1,95 @@
+{
+  "investor": {
+    "name": "Avery Example",
+    "pan": "ABCDE1234F"
+  },
+  "layout_family": "section",
+  "parser_support": "supported",
+  "scanned": false,
+  "scheme_count": 2,
+  "schemes": [
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 100,
+      "folio": "FOL20001",
+      "isin": "INF000CDF001",
+      "nav": 125.5,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF001",
+      "scheme_name": "Cedar Large Cap Fund - Direct Growth",
+      "transaction_count": 3,
+      "transaction_units": 100,
+      "transactions": [
+        {
+          "amount": 10000,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": -2000,
+          "date": "2026-05-15",
+          "nav": 100,
+          "type": "Redemption",
+          "units": -20
+        },
+        {
+          "amount": 2000,
+          "date": "2026-06-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 20
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 12550.0
+    },
+    {
+      "amc": "Cedar Fictional Mutual Fund",
+      "closing_units": 100,
+      "folio": "FOL20002",
+      "isin": "INF000CDF001",
+      "nav": 125.5,
+      "nav_date": "2026-06-30",
+      "opening_units": 0,
+      "scheme_code": "CDF001",
+      "scheme_name": "Cedar Large Cap Fund - Direct Growth",
+      "transaction_count": 3,
+      "transaction_units": 100,
+      "transactions": [
+        {
+          "amount": 10000,
+          "date": "2026-04-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 100
+        },
+        {
+          "amount": -2000,
+          "date": "2026-05-15",
+          "nav": 100,
+          "type": "Redemption",
+          "units": -20
+        },
+        {
+          "amount": 2000,
+          "date": "2026-06-01",
+          "nav": 100,
+          "type": "Purchase",
+          "units": 20
+        }
+      ],
+      "validation_errors": [],
+      "valuation": 12550.0
+    }
+  ],
+  "statement_period": {
+    "end": "2026-06-30",
+    "start": "2026-04-01"
+  },
+  "transaction_count": 6,
+  "validation_errors": [],
+  "validation_status": "valid"
+}
