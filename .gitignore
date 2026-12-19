@@ -2,8 +2,10 @@
 # Python cache files
 __pycache__/
 *.py[cod]
-__pycache__/
-*.pyc
-.venv/
 venv/
 .env
+.pytest_cache/
+.env
+!.env.example
+.coverage
+/*.pdf

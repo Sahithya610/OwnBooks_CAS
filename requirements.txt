@@ -13,3 +13,4 @@ httpx
 reportlab
 python-multipart
 alembic
+Pillow
