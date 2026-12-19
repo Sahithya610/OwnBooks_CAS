@@ -19,16 +19,13 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_check_constraint(
-        "check_report_status",
-        "reports",
-        "status IN ('RECEIVED', 'PROCESSING', 'COMPLETED', 'PARTIAL', 'FAILED')"
-    )
+    with op.batch_alter_table("reports") as batch_op:
+        batch_op.create_check_constraint(
+            "check_report_status",
+            "status IN ('RECEIVED', 'PROCESSING', 'COMPLETED', 'PARTIAL', 'FAILED')",
+        )
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "check_report_status",
-        "reports",
-        type_="check"
-    )
+    with op.batch_alter_table("reports") as batch_op:
+        batch_op.drop_constraint("check_report_status", type_="check")

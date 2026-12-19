@@ -19,40 +19,23 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_check_constraint(
-        "check_holding_units_nonnegative",
-        "holdings",
-        "closing_units IS NULL OR closing_units >= 0"
-    )
-
-    op.create_check_constraint(
-        "check_holding_nav_nonnegative",
-        "holdings",
-        "closing_nav IS NULL OR closing_nav >= 0"
-    )
-
-    op.create_check_constraint(
-        "check_holding_valuation_nonnegative",
-        "holdings",
-        "valuation IS NULL OR valuation >= 0"
-    )
+    with op.batch_alter_table("holdings") as batch_op:
+        batch_op.create_check_constraint(
+            "check_holding_units_nonnegative",
+            "closing_units IS NULL OR closing_units >= 0",
+        )
+        batch_op.create_check_constraint(
+            "check_holding_nav_nonnegative",
+            "closing_nav IS NULL OR closing_nav >= 0",
+        )
+        batch_op.create_check_constraint(
+            "check_holding_valuation_nonnegative",
+            "valuation IS NULL OR valuation >= 0",
+        )
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "check_holding_valuation_nonnegative",
-        "holdings",
-        type_="check"
-    )
-
-    op.drop_constraint(
-        "check_holding_nav_nonnegative",
-        "holdings",
-        type_="check"
-    )
-
-    op.drop_constraint(
-        "check_holding_units_nonnegative",
-        "holdings",
-        type_="check"
-    )
+    with op.batch_alter_table("holdings") as batch_op:
+        batch_op.drop_constraint("check_holding_valuation_nonnegative", type_="check")
+        batch_op.drop_constraint("check_holding_nav_nonnegative", type_="check")
+        batch_op.drop_constraint("check_holding_units_nonnegative", type_="check")

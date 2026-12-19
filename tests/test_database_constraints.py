@@ -62,6 +62,32 @@ def test_negative_holding_units_rejected():
         db.close()
 
 
+def test_negative_holding_opening_units_rejected():
+    db = SessionLocal()
+    try:
+        report = Report(
+            file_hash=unique_hash(),
+            filename="negative_opening_units.pdf",
+            investor_ref="TEST_OPENING_UNITS",
+        )
+        db.add(report)
+        db.flush()
+
+        holding = Holding(
+            report_id=report.id,
+            amc="Test AMC",
+            scheme_name="Test Fund",
+            opening_units=-1,
+        )
+        db.add(holding)
+
+        with pytest.raises(IntegrityError):
+            db.commit()
+    finally:
+        db.rollback()
+        db.close()
+
+
 def test_negative_transaction_nav_rejected():
     db = SessionLocal()
     try:
