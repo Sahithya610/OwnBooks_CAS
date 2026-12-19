@@ -15,6 +15,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     JSON,
+    Index,
     func
 )
 
@@ -262,6 +263,11 @@ class Transaction(Base):
         "nav IS NULL OR nav >= 0",
         name="check_transaction_nav_nonnegative"
     ),
+    Index(
+        "ix_transactions_holding_date",
+        "holding_id",
+        "txn_date"
+    ),
 )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -325,6 +331,11 @@ class ArbitrageFund(Base):
         "nav IS NULL OR nav >= 0",
         name="check_arbitrage_fund_nav_nonnegative"
     ),
+    Index(
+    "ix_arbitrage_funds_isin_nav_date",
+    "isin",
+    "nav_date"
+)
 )
 
     id: Mapped[uuid.UUID] = mapped_column(
