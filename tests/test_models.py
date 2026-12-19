@@ -65,10 +65,43 @@ def test_primary_keys_exist():
 
 
 def test_transaction_dedupe_is_unique():
+    unique_constraints = {
+        tuple(constraint.columns.keys())
+        for constraint in Transaction.__table__.constraints
+        if constraint.__class__.__name__ == "UniqueConstraint"
+    }
 
-    column = Transaction.__table__.columns["dedupe_key"]
+    assert ("holding_id", "dedupe_key") in unique_constraints
 
-    assert column.unique is True
+
+def test_holding_opening_units_is_nullable_numeric():
+    column = Holding.__table__.columns["opening_units"]
+
+    assert column.nullable is True
+    assert column.type.precision == 20
+    assert column.type.scale == 6
+
+
+def test_scheme_code_indexes_are_scoped_by_amc():
+    holding_indexes = {
+        index.name: tuple(column.name for column in index.columns)
+        for index in Holding.__table__.indexes
+    }
+    fund_indexes = {
+        index.name: tuple(column.name for column in index.columns)
+        for index in ArbitrageFund.__table__.indexes
+    }
+
+    assert holding_indexes["ix_holdings_amc_scheme_code"] == ("amc", "scheme_code")
+    assert fund_indexes["ix_arbitrage_funds_amc_scheme_code"] == ("amc", "scheme_code")
+
+
+def test_report_file_hash_is_indexed_but_not_unique():
+    column = Report.__table__.columns["file_hash"]
+    indexes = {index.name: index for index in Report.__table__.indexes}
+
+    assert column.unique is not True
+    assert indexes["ix_reports_file_hash"].unique is False
 
 
 def test_result_job_id_is_unique():

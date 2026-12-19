@@ -47,7 +47,6 @@ class Report(Base):
     file_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
-        unique=True,
         index=True
     )
 
@@ -172,6 +171,8 @@ class Holding(Base):
 
     __tablename__ = "holdings"
     __table_args__ = (
+    CheckConstraint("opening_units IS NULL OR opening_units >= 0",
+                    name="check_holding_opening_units_nonnegative"),
     CheckConstraint("closing_units IS NULL OR closing_units >= 0",
                     name="check_holding_units_nonnegative"),
 
@@ -180,6 +181,7 @@ class Holding(Base):
 
     CheckConstraint("valuation IS NULL OR valuation >= 0",
                     name="check_holding_valuation_nonnegative"),
+    Index("ix_holdings_amc_scheme_code", "amc", "scheme_code"),
 )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -226,6 +228,11 @@ class Holding(Base):
         nullable=True
     )
 
+    opening_units: Mapped[Decimal | None] = mapped_column(
+        Numeric(20, 6),
+        nullable=True
+    )
+
     closing_nav: Mapped[Decimal | None] = mapped_column(
         Numeric(20, 6),
         nullable=True
@@ -259,6 +266,7 @@ class Transaction(Base):
 
     __tablename__ = "transactions"
     __table_args__ = (
+    UniqueConstraint("holding_id", "dedupe_key", name="uq_transactions_holding_dedupe"),
     CheckConstraint(
         "nav IS NULL OR nav >= 0",
         name="check_transaction_nav_nonnegative"
@@ -310,8 +318,7 @@ class Transaction(Base):
 
     dedupe_key: Mapped[str] = mapped_column(
         String(64),
-        nullable=False,
-        unique=True
+        nullable=False
     )
 
     holding: Mapped["Holding"] = relationship(
@@ -335,7 +342,8 @@ class ArbitrageFund(Base):
     "ix_arbitrage_funds_isin_nav_date",
     "isin",
     "nav_date"
-)
+),
+    Index("ix_arbitrage_funds_amc_scheme_code", "amc", "scheme_code"),
 )
 
     id: Mapped[uuid.UUID] = mapped_column(

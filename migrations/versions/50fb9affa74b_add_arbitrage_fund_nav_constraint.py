@@ -19,16 +19,12 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_check_constraint(
-        "check_arbitrage_fund_nav_nonnegative",
-        "arbitrage_funds",
-        "nav IS NULL OR nav >= 0"
-    )
+    with op.batch_alter_table("arbitrage_funds") as batch_op:
+        batch_op.create_check_constraint(
+            "check_arbitrage_fund_nav_nonnegative", "nav IS NULL OR nav >= 0"
+        )
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "check_arbitrage_fund_nav_nonnegative",
-        "arbitrage_funds",
-        type_="check"
-    )
+    with op.batch_alter_table("arbitrage_funds") as batch_op:
+        batch_op.drop_constraint("check_arbitrage_fund_nav_nonnegative", type_="check")
