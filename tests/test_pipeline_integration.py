@@ -28,14 +28,14 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     expected = json.loads(expected_path.read_text(encoding="utf-8"))
     form_data = {"password": PASSWORD} if fixture == "cas_password_protected" else None
     if fixture in _FIXTURE_EXPECTED_ERRORS:
-        import app.main as api
+        from app.services import cas_processor
 
         def downstream_must_not_run(*args, **kwargs):
             pytest.fail(f"Invalid fixture {fixture} reached downstream analysis")
 
-        monkeypatch.setattr(api, "match_funds", downstream_must_not_run)
-        monkeypatch.setattr(api, "analyze_transactions", downstream_must_not_run)
-        monkeypatch.setattr(api, "identify_switch_candidates", downstream_must_not_run)
+        monkeypatch.setattr(cas_processor, "match_funds", downstream_must_not_run)
+        monkeypatch.setattr(cas_processor, "analyze_transactions", downstream_must_not_run)
+        monkeypatch.setattr(cas_processor, "identify_switch_candidates", downstream_must_not_run)
 
     with TestClient(app) as client:
         response = client.post(

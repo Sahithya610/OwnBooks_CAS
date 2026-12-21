@@ -5,7 +5,7 @@ __pycache__/
 venv/
 .env
 .pytest_cache/
-.env
+.env.*
 !.env.example
 .coverage
 /*.pdf

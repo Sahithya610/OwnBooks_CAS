@@ -2,6 +2,11 @@
 
 OwnBooks accepts Consolidated Account Statement (CAS) PDFs and extracts scheme holdings and transactions for validation and portfolio analysis.
 
+## Integration documentation
+
+- [HTTP API contract](docs/API.md): endpoints, multipart fields, JSON structure, status codes, and examples.
+- [Architecture and integration status](docs/architecture.md): implemented/partial/pending features, module ownership, Member 2 and Member 3 interfaces, deployment requirements, and idempotency limitations.
+
 ## Architecture
 
 The upload flow in `app/main.py` is:
@@ -30,9 +35,33 @@ On macOS or Linux, activate with `source .venv/bin/activate` instead. Start the 
 uvicorn app.main:app --reload
 ```
 
-No environment variables are currently required for the upload flow. Do not put real CAS passwords or credentials in source files or fixture expectations.
+The upload flow does not currently use the database. The database layer requires `DATABASE_URL` when its session module is imported. For local database work, copy `.env.example` to `.env` and replace its placeholders with your local PostgreSQL connection details. Keep `.env` untracked and never place real credentials in source files or fixture expectations. Install the PostgreSQL driver with the requirements above, then apply the schema with:
+
+```bash
+python -m alembic upgrade head
+```
+
+`python scripts/create_tables.py` runs the same Alembic upgrade. `app/db/session.py:init_db()` remains available for test or disposable environments, but `create_all()` does not apply schema migrations.
 
 ## API usage
+
+### Health and readiness
+
+- `GET /health` is a liveness check and returns `{"status":"alive"}` while the application process can serve requests.
+- `GET /ready` checks that the arbitrage reference data can be loaded and validated. It returns `{"status":"ready","checks":...}` when available, or HTTP 503 with sanitized dependency statuses when a required dependency is unavailable.
+- The readiness response includes scheduler status (`running`, `disabled`, or an unavailable state). An intentionally disabled scheduler does not make the service unready. The database is not checked because the current CAS request pipeline does not depend on database persistence.
+
+Set `LOG_LEVEL` to a Python logging level such as `INFO`, `WARNING`, or `DEBUG`; the default is `INFO`. Application logs use structured JSON fields and omit CAS message text and investor or financial values.
+
+### Upload security and deployment
+
+`MAX_PDF_UPLOAD_SIZE_BYTES` sets the per-PDF limit; it defaults to 10 MiB and must be a positive integer. The upload route reads in bounded chunks, and an ASGI request-body limit rejects oversized multipart uploads before form parsing. The route checks a PDF header and then uses the PDF reader to validate and parse the document. Filenames containing path separators, control characters, unsupported suffixes, or excessive length are rejected; temporary files use generated names and are deleted after processing.
+
+PDF passwords are passed only to PDF extraction and are not logged or included in responses. Do not enable request-body logging in the reverse proxy or application server. `.env` and `.env.*` files are ignored except `.env.example`; keep real credentials out of source control.
+
+The service does not currently define PMS authentication or user-level authorization. Before exposing it to PMS users, deploy behind TLS and an agreed authentication and authorization gateway, with request rate/concurrency limits and proxy upload limits. The identity claims, roles, tenant boundaries, and audit requirements need an integration contract; this repository does not invent one.
+
+The scheduler and batch providers are trusted in-process callables. Keep provider configuration and file sources restricted to trusted code and storage. The current job store is in-memory and retains completed CAS results for idempotent replay during the process lifetime; it is not a persistent or access-controlled records store.
 
 `POST /reports/upload` accepts multipart form data with a PDF field named `file` and an optional `password` field for encrypted PDFs. For example:
 
@@ -46,15 +75,22 @@ Omit the password field for unencrypted PDFs. Passwords are passed to the PDF re
 
 ### Fund matcher input and output
 
-`match_funds(cas_data, reference_data=None)` accepts CAS data with a `schemes` list. Each scheme contains its original CAS fields, including an optional `isin`, `folio`, and a finite positive `nav`. `reference_data` is an optional list of records with string `isin` and finite positive `nav` fields. Passing `None` loads `data/sample/arbitrage.csv`; passing an empty list explicitly supplies no reference records.
+`match_funds(cas_data, reference_data=None)` accepts CAS data with a `schemes` list. Each scheme contains its original CAS fields, including optional `isin`, `scheme_code`, `scheme_code_namespace`, `folio`, and a finite positive `nav`. `reference_data` is an optional list of records with string `isin` and finite positive `nav` fields; scheme-code matching also requires `scheme_code` and `scheme_code_namespace`. Passing `None` loads `data/sample/arbitrage.csv`; passing an empty list explicitly supplies no reference records.
 
-Matching uses exact normalized ISINs (trimmed, uppercase). A matched record includes `match_method: "ISIN"`, `match_status: "MATCHED"`, the original scheme in `cas_scheme`, its reference record, and the existing signed NAV difference. Unmatched entries retain the original CAS scheme fields and add `match_status: "UNMATCHED"` plus one of these `match_reason` codes:
+Matching first uses exact normalized ISINs (trimmed, uppercase). Only if the CAS ISIN is absent does it try exact scheme code, and only when both sides provide the same normalized `scheme_code_namespace`. A present but unmatched ISIN is never overridden by a scheme code. Scheme-code matches are rejected if AMC or plan details conflict when both sides provide those details. Multiple reference rows with the same code and namespace are ambiguous and cause a reference-data error when that fallback is needed.
 
-- `missing_isin`: the CAS holding has no ISIN.
+A matched record includes `match_method: "ISIN"` or `"SCHEME_CODE"`, `match_status: "MATCHED"`, the original scheme in `cas_scheme`, its reference record, and the existing signed NAV difference. Unmatched entries retain the original CAS scheme fields and add `match_status: "UNMATCHED"` plus a `match_reason` code:
+
+- `missing_isin`: the CAS holding has no ISIN and no usable scheme code while reference data is available.
 - `isin_not_found`: the ISIN is not present in a nonempty reference index.
-- `empty_reference_data`: an ISIN is present but the supplied reference list is empty.
+- `empty_reference_data`: the supplied reference list is empty, so identifier lookup cannot be performed.
+- `scheme_code_namespace_missing`: a scheme code is present, but its namespace is absent.
+- `scheme_code_not_found`: the code and namespace do not identify a reference record.
+- `scheme_code_metadata_conflict`: the code points to a record with inconsistent AMC or plan details.
 
 These outcomes mean the holding could not be matched to the current reference data; they do not establish that it is a non-arbitrage fund. Repeated ISINs in different folios remain separate CAS holdings. Results retain `matched`, `unmatched`, `total_schemes`, `matched_count`, and `unmatched_count`, where the two counts sum to the total.
+
+The upload route currently runs `validate_cas()` before matching and skips downstream work when any validation error exists. Since missing ISIN is currently a validation error, scheme-code fallback is available to direct `match_funds()` callers but cannot yet rescue such a holding through `/reports/upload`. Integrating that path requires validation to preserve and report the missing-ISIN finding while distinguishing it from fatal financial or structural errors, then allow eligible holdings to reach matching without marking the CAS valid or weakening financial validation. The current parser and sample CSV also do not populate `scheme_code_namespace`; code matching through the API requires both sources to provide the same explicit namespace.
 
 Example result for one matched and one unmatched holding:
 
@@ -119,6 +155,8 @@ Install dependencies into the project virtual environment, then run:
 
 The suite includes field-by-field parser checks, validation and analysis tests, PDF password and OCR rejection checks, and FastAPI `TestClient` integration tests for every synthetic fixture. Fixture generation and source-derived expected JSON are implemented in `scripts/make_synthetic_cas.py`.
 
+Database tests default to an isolated in-memory SQLite database and do not connect to the configured PostgreSQL database. To run them against a dedicated disposable PostgreSQL test database, set `OWNBOOKS_TEST_DATABASE_URL`; never point it at a production or developer database.
+
 ### Synthetic fixture results
 
 The end-to-end upload test currently has 12 cases; each passed in the project environment:
@@ -147,3 +185,21 @@ These results describe generated synthetic documents only; they do not establish
 - Fund matching uses the sample arbitrage CSV, which is not a production reference feed.
 - The API response is not validated against `CASResponseSchema`; the schema and upload response currently describe different shapes.
 - Synthetic fixture values and the fixture password are test data only.
+
+## Current implementation boundary
+
+The upload pipeline, reusable CAS processor, in-process batch processor, opt-in scheduler utility, matcher, transaction analysis, health checks, and synthetic fixture tests are present. The scheduler is not started or supplied with data providers by FastAPI startup. Batch jobs use process-local storage. Database models/migrations are not connected to the CAS pipeline. The output schema exists but its builder and upload integration are pending. Empty comparison, change detection, fund identification, and several other integration modules are scaffolds; see [architecture and integration status](docs/architecture.md) before depending on them.
+
+Optional environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAX_PDF_UPLOAD_SIZE_BYTES` | `10485760` | Positive integer per-PDF upload limit. |
+| `LOG_LEVEL` | `INFO` | Python logging level. |
+| `CAS_SCHEDULER_ENABLED` | `false` | Opt into scheduler startup when a caller wires the scheduler. |
+| `CAS_SCHEDULER_DAILY_TIME` | unset | Required by `DailyCASScheduler.start()` when enabled; 24-hour `HH:MM`. |
+| `CAS_SCHEDULER_TIMEZONE` | `UTC` | APScheduler timezone when started. |
+| `DATABASE_URL` | none | Required when importing `app.db.session` or running Alembic; not used by the HTTP request pipeline. |
+| `OWNBOOKS_TEST_DATABASE_URL` | `sqlite://` test default | Optional dedicated disposable database for DB tests. |
+
+The app reads its runtime settings from process environment variables. Copy `.env.example` to `.env` for local database/migration work; Pydantic Settings reads `.env` for database setup, while `.env.example` itself is only a template.
