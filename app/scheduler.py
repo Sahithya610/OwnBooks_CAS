@@ -178,6 +178,9 @@ class DailyCASScheduler:
                 "total_reports": batch_summary.get("total_reports", len(reports)),
                 "successful_reports": batch_summary.get("successful_reports", 0),
                 "failed_reports": batch_summary.get("failed_reports", 0),
+                "total_holdings_processed": batch_summary.get(
+                    "total_holdings_processed", 0
+                ),
                 "processing_duration_seconds": duration,
                 "individual_results": result.get("results", []),
             }
