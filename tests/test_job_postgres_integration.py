@@ -6,15 +6,24 @@ database before running this module. This module never uses DATABASE_URL.
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 import os
+from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
+from alembic.migration import MigrationContext
+from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
-from app.db.models import Job, Report
+from app.db.models import Holding, Job, Report, Result, Transaction
+from app.db.session import settings
+from app.db.persistence import PersistenceAdapter
 from app.db.repositories.job import JobRepository
 
 
@@ -31,6 +40,54 @@ def _postgres_session_factory(isolation_level: str | None = None):
         engine.dispose()
         pytest.fail("POSTGRES_TEST_DATABASE_URL must point to a PostgreSQL database")
     return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def _persistence_report_values(label: str) -> dict[str, str]:
+    return {
+        "file_hash": uuid4().hex + uuid4().hex,
+        "filename": f"{label}.pdf",
+        "investor_ref": f"PG-PERSIST-{label}-{uuid4().hex}",
+    }
+
+
+def _valid_persistence_cas_data() -> dict:
+    return {
+        "statement_period": {"start": "2026-01-01", "end": "2026-06-30"},
+        "schemes": [
+            {
+                "amc": "PostgreSQL Test AMC",
+                "scheme_name": "Persistence Integration Fund",
+                "scheme_code": "PG-1001",
+                "isin": "INF000000001",
+                "folio": "PG-TEST-FOLIO",
+                "opening_units": 10.5,
+                "closing_units": 12.5,
+                "nav": 20.0,
+                "valuation": 250.0,
+                "transactions": [
+                    {
+                        "date": "15-02-2026",
+                        "type": "Purchase",
+                        "amount": 40.0,
+                        "units": 2.0,
+                        "nav": 20.0,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _cleanup_persistence_report(session_factory, investor_ref: str) -> None:
+    """Delete only the report snapshot identified by this test's unique ref."""
+    with session_factory() as cleanup_session:
+        reports = cleanup_session.scalars(
+            select(Report).where(Report.investor_ref == investor_ref)
+        ).all()
+        for report in reports:
+            cleanup_session.delete(report)
+        if reports:
+            cleanup_session.commit()
 
 
 @pytest.fixture
@@ -416,3 +473,360 @@ def test_postgresql_recovery_fences_out_stale_worker(
                     if report is not None:
                         cleanup_session.delete(report)
                 cleanup_session.commit()
+
+
+def test_postgresql_persistence_adapter_commits_complete_snapshot(
+    postgres_session_factory,
+):
+    """Top-level adapter persistence is committed and visible to another session."""
+    report_values = _persistence_report_values("adapter-success")
+    investor_ref = report_values["investor_ref"]
+    report_id = None
+
+    try:
+        with postgres_session_factory() as writer_session:
+            persisted = PersistenceAdapter(writer_session).persist_processing(
+                report_values=report_values,
+                cas_data=_valid_persistence_cas_data(),
+                processing_result={"status": "ok", "score": 1.25},
+            )
+            report_id = persisted.report.id
+            assert writer_session.in_transaction() is False
+
+        with postgres_session_factory() as reader_session:
+            report = reader_session.get(Report, report_id)
+            assert report is not None
+            jobs = reader_session.scalars(
+                select(Job).where(Job.report_id == report_id)
+            ).all()
+            holdings = reader_session.scalars(
+                select(Holding).where(Holding.report_id == report_id)
+            ).all()
+            transactions = reader_session.scalars(
+                select(Transaction)
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .where(Holding.report_id == report_id)
+            ).all()
+            results = reader_session.scalars(
+                select(Result).join(Job, Result.job_id == Job.id)
+                .where(Job.report_id == report_id)
+            ).all()
+
+            assert len(jobs) == 1
+            assert jobs[0].status == "COMPLETED"
+            assert len(holdings) == 1
+            assert holdings[0].opening_units == Decimal("10.500000")
+            assert holdings[0].closing_units == Decimal("12.500000")
+            assert len(transactions) == 1
+            assert len(results) == 1
+            assert results[0].result_json == {"status": "ok", "score": 1.25}
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_persistence_adapter_rolls_back_after_flushed_records(
+    postgres_session_factory,
+):
+    """A mapping failure after the first holding flush leaves no partial snapshot."""
+    report_values = _persistence_report_values("adapter-rollback")
+    investor_ref = report_values["investor_ref"]
+    invalid_data = _valid_persistence_cas_data()
+    invalid_data["schemes"].append(
+        {
+            "amc": None,
+            "scheme_name": "Invalid Scheme After First Flush",
+            "transactions": [],
+        }
+    )
+
+    try:
+        with postgres_session_factory() as writer_session:
+            with pytest.raises(ValueError, match="requires scheme_name and amc"):
+                PersistenceAdapter(writer_session).persist_processing(
+                    report_values=report_values,
+                    cas_data=invalid_data,
+                    processing_result={"status": "must roll back"},
+                )
+
+        with postgres_session_factory() as verify_session:
+            report_ids = list(
+                verify_session.scalars(
+                    select(Report.id).where(Report.investor_ref == investor_ref)
+                )
+            )
+            assert report_ids == []
+            assert verify_session.scalar(
+                select(func.count(Job.id))
+                .join(Report, Job.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Holding.id))
+                .join(Report, Holding.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .join(Report, Holding.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Result.id))
+                .join(Job, Result.job_id == Job.id)
+                .join(Report, Job.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_persistence_adapter_preserves_caller_transaction(
+    postgres_session_factory,
+):
+    """Adapter savepoint completion does not commit its caller's transaction."""
+    report_values = _persistence_report_values("adapter-caller-rollback")
+    investor_ref = report_values["investor_ref"]
+
+    try:
+        with postgres_session_factory() as caller_session:
+            outer_transaction = caller_session.begin()
+            try:
+                persisted = PersistenceAdapter(caller_session).persist_processing(
+                    report_values=report_values,
+                    cas_data=_valid_persistence_cas_data(),
+                    processing_result={"status": "outer transaction"},
+                )
+
+                assert caller_session.in_transaction()
+                assert outer_transaction.is_active
+                assert caller_session.get(Report, persisted.report.id) is not None
+
+                # The adapter's savepoint is complete, but its rows remain
+                # private to the outer transaction and are removed on rollback.
+                with postgres_session_factory() as observer_session:
+                    assert observer_session.scalar(
+                        select(func.count(Report.id)).where(
+                            Report.investor_ref == investor_ref
+                        )
+                    ) == 0
+                outer_transaction.rollback()
+            finally:
+                if outer_transaction.is_active:
+                    outer_transaction.rollback()
+
+        with postgres_session_factory() as verify_session:
+            assert verify_session.scalar(
+                select(func.count(Report.id)).where(
+                    Report.investor_ref == investor_ref
+                )
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Job.id))
+                .join(Report, Job.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Holding.id))
+                .join(Report, Holding.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .join(Report, Holding.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Result.id))
+                .join(Job, Result.job_id == Job.id)
+                .join(Report, Job.report_id == Report.id)
+                .where(Report.investor_ref == investor_ref)
+            ) == 0
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_job_migration_preserves_legacy_data_in_isolated_schema(
+    monkeypatch,
+):
+    """Migrate a disposable schema in a dedicated test database.
+
+    Set POSTGRES_MIGRATION_TEST_DATABASE_URL to a dedicated PostgreSQL
+    database whose name starts with ``ownbooks_migration_test``. The test
+    creates a random schema, upgrades it, and drops only that schema in the
+    ``finally`` block. It never uses POSTGRES_TEST_DATABASE_URL.
+    """
+    database_url = os.environ.get("POSTGRES_MIGRATION_TEST_DATABASE_URL")
+    if not database_url:
+        pytest.skip(
+            "POSTGRES_MIGRATION_TEST_DATABASE_URL must name a disposable PostgreSQL test database"
+        )
+
+    url = make_url(database_url)
+    if url.get_backend_name() != "postgresql":
+        pytest.fail("POSTGRES_MIGRATION_TEST_DATABASE_URL must point to PostgreSQL")
+    if not url.database or not url.database.casefold().startswith(
+        "ownbooks_migration_test"
+    ):
+        pytest.fail(
+            "Migration tests require a dedicated database named ownbooks_migration_test*"
+        )
+    if url.database.casefold() == "ownbooks_job_test":
+        pytest.fail("Refusing to run migrations against ownbooks_job_test")
+
+    schema_name = f"job_migration_test_{uuid4().hex}"
+    admin_engine = create_engine(database_url, pool_pre_ping=True)
+    scoped_engine = None
+    try:
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+
+        query = dict(url.query)
+        query["options"] = f"-csearch_path={schema_name}"
+        scoped_url = url.set(query=query)
+        scoped_url_text = scoped_url.render_as_string(hide_password=False)
+        monkeypatch.setattr(settings, "DATABASE_URL", scoped_url_text)
+        scoped_engine = create_engine(scoped_url_text, pool_pre_ping=True)
+
+        project_root = Path(__file__).resolve().parents[1]
+        alembic_config = Config(str(project_root / "alembic.ini"))
+
+        # Build the exact preceding schema through the normal Alembic chain.
+        command.upgrade(alembic_config, "7f4c2d9a1b60")
+
+        report_id = uuid4()
+        status_job_ids = {
+            status: uuid4()
+            for status in ("QUEUED", "RUNNING", "COMPLETED", "PARTIAL", "FAILED")
+        }
+        result_id = uuid4()
+        with scoped_engine.begin() as connection:
+            legacy_metadata = sa.MetaData()
+            legacy_metadata.reflect(
+                bind=connection,
+                only=("reports", "jobs", "results"),
+            )
+            reports = legacy_metadata.tables["reports"]
+            jobs = legacy_metadata.tables["jobs"]
+            results = legacy_metadata.tables["results"]
+
+            connection.execute(
+                reports.insert().values(
+                    id=report_id,
+                    file_hash=uuid4().hex + uuid4().hex,
+                    filename="legacy-before-job-migration.pdf",
+                    investor_ref=f"PG-MIGRATION-{uuid4().hex}",
+                    status="RECEIVED",
+                )
+            )
+            for attempt, (status, job_id) in enumerate(status_job_ids.items()):
+                connection.execute(
+                    jobs.insert().values(
+                        id=job_id,
+                        report_id=report_id,
+                        status=status,
+                        attempts=attempt,
+                        error_code=None,
+                        error_message=None,
+                    )
+                )
+            connection.execute(
+                results.insert().values(
+                    id=result_id,
+                    job_id=status_job_ids["COMPLETED"],
+                    schema_version="1.0",
+                    result_json={"legacy": True, "preserve": "result"},
+                    created_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+                )
+            )
+
+        command.upgrade(alembic_config, "head")
+
+        with scoped_engine.connect() as connection:
+            inspector = sa.inspect(connection)
+            job_columns = {
+                column["name"]: column
+                for column in inspector.get_columns("jobs", schema=schema_name)
+            }
+            expected_columns = {
+                "idempotency_key",
+                "created_at",
+                "duration_seconds",
+                "heartbeat_at",
+                "items_total",
+                "items_processed",
+                "items_failed",
+                "recovery_count",
+                "last_recovered_at",
+                "claim_generation",
+            }
+            assert expected_columns <= job_columns.keys()
+
+            unique_names = {
+                constraint["name"]
+                for constraint in inspector.get_unique_constraints(
+                    "jobs", schema=schema_name
+                )
+            }
+            check_names = {
+                constraint["name"]
+                for constraint in inspector.get_check_constraints(
+                    "jobs", schema=schema_name
+                )
+            }
+            assert "uq_jobs_idempotency_key" in unique_names
+            assert "check_job_status" in check_names
+            assert "check_job_counts_nonnegative" in check_names
+
+            migrated_metadata = sa.MetaData()
+            migrated_jobs = sa.Table(
+                "jobs", migrated_metadata, schema=schema_name, autoload_with=connection
+            )
+            migrated_results = sa.Table(
+                "results", migrated_metadata, schema=schema_name, autoload_with=connection
+            )
+            migrated_report = connection.execute(
+                sa.select(migrated_jobs).where(
+                    migrated_jobs.c.id == status_job_ids["QUEUED"]
+                )
+            ).mappings().one()
+            assert migrated_report["report_id"] == report_id
+            assert migrated_report["idempotency_key"] is None
+            assert migrated_report["created_at"] is not None
+            assert migrated_report["duration_seconds"] is None
+            assert migrated_report["heartbeat_at"] is None
+            assert migrated_report["items_total"] == 0
+            assert migrated_report["items_processed"] == 0
+            assert migrated_report["items_failed"] == 0
+            assert migrated_report["recovery_count"] == 0
+            assert migrated_report["last_recovered_at"] is None
+            assert migrated_report["claim_generation"] == 0
+
+            migrated_statuses = {
+                row["status"]
+                for row in connection.execute(
+                    sa.select(migrated_jobs.c.status).where(
+                        migrated_jobs.c.report_id == report_id
+                    )
+                ).mappings()
+            }
+            assert migrated_statuses == set(status_job_ids)
+
+            preserved_result = connection.execute(
+                sa.select(migrated_results).where(migrated_results.c.id == result_id)
+            ).mappings().one()
+            assert preserved_result["job_id"] == status_job_ids["COMPLETED"]
+            assert preserved_result["result_json"] == {
+                "legacy": True,
+                "preserve": "result",
+            }
+            assert MigrationContext.configure(connection).get_current_revision() == (
+                "3b6a1df9c42e"
+            )
+    finally:
+        if scoped_engine is not None:
+            scoped_engine.dispose()
+        with admin_engine.begin() as connection:
+            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        admin_engine.dispose()
