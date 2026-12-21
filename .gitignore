@@ -9,3 +9,5 @@ venv/
 !.env.example
 .coverage
 /*.pdf
+
+benchmark-results/
