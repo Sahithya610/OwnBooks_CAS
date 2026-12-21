@@ -14,7 +14,10 @@ from app.arbitrage.loader import (
     load_arbitrage_funds,
 )
 from app.db.models import ArbitrageFund
-from app.db.repositories.arbitrage_fund import ArbitrageFundRepository
+from app.db.repositories.arbitrage_fund import (
+    ArbitrageFundRepository,
+    ArbitrageReferenceConflictError,
+)
 from app.db.session import Base
 from app.services.fund_matcher import match_funds
 
@@ -122,9 +125,106 @@ def test_latest_nav_selection_and_deterministic_same_date_tie(db_session):
     latest = get_database_reference_data(db_session, source="provider-a")
 
     assert len(latest) == 1
-    assert latest[0]["nav"] == 11.0
+    assert latest[0]["nav"] == Decimal("11.00")
     assert latest[0]["nav_date"] == "2026-02-28"
     assert latest[0]["source"] == "provider-a"
+
+
+def test_as_of_lookup_selects_exact_or_previous_date_and_preserves_decimal(db_session):
+    repository = ArbitrageFundRepository(db_session)
+    repository.create(
+        amc="Example AMC", scheme_name="Example Fund", isin="INF000123456",
+        nav=Decimal("10.125001"), nav_date=date(2026, 1, 31), source="provider-a",
+    )
+    repository.create(
+        amc="Example AMC", scheme_name="Example Fund", isin="INF000123456",
+        nav=Decimal("10.250001"), nav_date=date(2026, 2, 28), source="provider-a",
+    )
+
+    exact = repository.get_latest_nav_on_or_before(
+        " inf000123456 ", date(2026, 2, 28), source="provider-a"
+    )
+    previous = repository.get_latest_nav_on_or_before(
+        "INF000123456", date(2026, 2, 15), source="provider-a"
+    )
+
+    assert exact.nav_date == date(2026, 2, 28)
+    assert exact.nav == Decimal("10.250001")
+    assert previous.nav_date == date(2026, 1, 31)
+    assert previous.nav == Decimal("10.125001")
+
+
+def test_as_of_lookup_rejects_future_only_and_reports_missing_isin(db_session):
+    repository = ArbitrageFundRepository(db_session)
+    repository.create(
+        amc="Example AMC", scheme_name="Example Fund", isin="INF000123456",
+        nav=Decimal("10.25"), nav_date=date(2026, 3, 1), source="provider-a",
+    )
+
+    assert repository.get_latest_nav_on_or_before(
+        "INF000123456", date(2026, 2, 28), source="provider-a"
+    ) is None
+    assert repository.get_latest_nav_on_or_before(
+        "", date(2026, 3, 2), source="provider-a"
+    ) is None
+    assert repository.get_latest_nav_on_or_before(
+        "INF000999999", date(2026, 3, 2), source="provider-a"
+    ) is None
+
+
+def test_as_of_lookup_requires_explicit_source_for_multiple_sources(db_session):
+    repository = ArbitrageFundRepository(db_session)
+    for source, nav in (("provider-a", "10.25"), ("provider-b", "10.30")):
+        repository.create(
+            amc="Example AMC", scheme_name="Example Fund", isin="INF000123456",
+            nav=Decimal(nav), nav_date=date(2026, 2, 28), source=source,
+        )
+
+    with pytest.raises(ArbitrageReferenceConflictError) as exc_info:
+        repository.get_latest_nav_on_or_before("INF000123456", date(2026, 2, 28))
+
+    assert {record.source for record in exc_info.value.records} == {
+        "provider-a", "provider-b"
+    }
+    selected = repository.get_latest_nav_on_or_before(
+        "INF000123456", date(2026, 2, 28), source="provider-b"
+    )
+    assert selected.source == "provider-b"
+    assert selected.nav == Decimal("10.30")
+
+
+def test_repeated_identical_csv_import_is_idempotent(db_session, tmp_path):
+    csv_path = _write_csv(
+        tmp_path,
+        ["Example AMC,Example Fund,INF000123456,1001,10.250001,2026-02-28"],
+    )
+
+    first = load_arbitrage_funds(db_session, csv_path, source="provider-a")
+    second = load_arbitrage_funds(db_session, csv_path, source="provider-a")
+
+    assert first.inserted_count == 1
+    assert second.inserted_count == 0
+    assert db_session.scalar(select(func.count(ArbitrageFund.id))) == 1
+    assert ArbitrageFundRepository(db_session).get_nav_history("INF000123456")[0].nav == Decimal("10.250001")
+
+
+def test_repeated_csv_import_with_changed_observation_is_rejected(db_session, tmp_path):
+    first_csv = _write_csv(
+        tmp_path,
+        ["Example AMC,Example Fund,INF000123456,1001,10.25,2026-02-28"],
+    )
+    changed_csv = tmp_path / "changed.csv"
+    changed_csv.write_text(
+        "amc,scheme_name,isin,scheme_code,nav,nav_date\n"
+        "Example AMC,Example Fund,INF000123456,1001,10.30,2026-02-28\n",
+        encoding="utf-8",
+    )
+    load_arbitrage_funds(db_session, first_csv, source="provider-a")
+
+    with pytest.raises(ArbitrageDataError, match="Conflicting repeated reference"):
+        load_arbitrage_funds(db_session, changed_csv, source="provider-a")
+
+    assert db_session.scalar(select(func.count(ArbitrageFund.id))) == 1
 
 
 def test_reference_retrieval_reports_empty_source(db_session):

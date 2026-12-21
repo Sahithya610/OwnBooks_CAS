@@ -8,6 +8,7 @@ import logging
 import secrets
 import tempfile
 import time
+from decimal import Decimal
 from pathlib import Path
 
 from app.extraction.pdf_reader import (
@@ -39,6 +40,15 @@ DEFAULT_JOB_STORE = InMemoryJobStore()
 DEFAULT_PROCESSING_CONFIG = {"pipeline_version": 1}
 _PASSWORD_FINGERPRINT_KEY = secrets.token_bytes(32)
 logger = logging.getLogger(__name__)
+
+
+def _json_default(value):
+    """Convert Decimal values only when producing the JSON batch response."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError("Batch result contains a non-finite Decimal")
+        return float(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def _stable_fingerprint(value, *, sort_records=False):
@@ -510,6 +520,11 @@ def process_cas_batch(
         "execution_duration_seconds": round(time.perf_counter() - started, 6),
     }
     batch_result = {"results": results, "summary": summary}
-    # Keep a clear guarantee that returned data can be encoded as strict JSON.
-    json.dumps(batch_result, allow_nan=False)
-    return batch_result
+    # Round-trip at the response boundary so Decimal calculations remain exact
+    # internally while callers receive a strict JSON-compatible structure.
+    encoded_result = json.dumps(
+        batch_result,
+        allow_nan=False,
+        default=_json_default,
+    )
+    return json.loads(encoded_result)

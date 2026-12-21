@@ -5,8 +5,10 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.db.models import ArbitrageFund
 from app.db.repositories.arbitrage_fund import ArbitrageFundRepository
 from app.services.fund_matcher import ReferenceDataError, load_reference_data
 
@@ -111,7 +113,47 @@ def load_arbitrage_funds(
     repository = ArbitrageFundRepository(session)
     try:
         with session.begin_nested():
-            inserted = repository.create_many(records)
+            isins = {record["isin"] for record in records}
+            dates = {record["nav_date"] for record in records}
+            # Check existing source/ISIN/date keys before inserting. Identical
+            # observations are no-ops; changed content under an existing key
+            # is rejected rather than silently rewriting historical provenance.
+            existing_rows = list(session.scalars(
+                select(ArbitrageFund).where(
+                    ArbitrageFund.source == source,
+                    func.upper(func.trim(ArbitrageFund.isin)).in_(isins),
+                    ArbitrageFund.nav_date.in_(dates),
+                )
+            ))
+            existing_by_key: dict[tuple[str, date], list[ArbitrageFund]] = {}
+            for fund in existing_rows:
+                existing_by_key.setdefault(
+                    (fund.isin.strip().upper(), fund.nav_date), []
+                ).append(fund)
+            pending = []
+            for record in records:
+                key = (record["isin"], record["nav_date"])
+                existing_matches = existing_by_key.get(key, [])
+                if not existing_matches:
+                    pending.append(record)
+                    continue
+                for existing in existing_matches:
+                    same_observation = (
+                        existing.amc == record["amc"]
+                        and existing.scheme_name == record["scheme_name"]
+                        and (existing.scheme_code or None) == record["scheme_code"]
+                        and Decimal(existing.nav) == record["nav"]
+                    )
+                    if same_observation:
+                        continue
+                    raise ArbitrageDataError(
+                        "Conflicting repeated reference observation for "
+                        f"{record['isin']} on {record['nav_date'].isoformat()} "
+                        f"from source {source!r}"
+                    )
+            inserted = repository.create_many(pending) if pending else []
+    except ArbitrageDataError:
+        raise
     except Exception as exc:
         raise ArbitrageDataError("Unable to persist reference NAV data") from exc
 
