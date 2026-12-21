@@ -4,7 +4,7 @@ import hashlib
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterator
 from uuid import UUID
@@ -92,6 +92,9 @@ class PersistenceAdapter:
         with self._atomic():
             report = self.reports.create_snapshot(**values)
             job = self.jobs.create(report.id, **(job_values or {}))
+            claim = self.jobs.claim(job.id)
+            if not claim.claimed or claim.job is None:
+                raise RuntimeError(f"Newly created job could not be claimed: {claim.reason}")
 
             for scheme in cas_data["schemes"]:
                 if not isinstance(scheme, dict):
@@ -129,9 +132,17 @@ class PersistenceAdapter:
                 result_json=normalized_result,
                 schema_version=schema_version,
             )
-            self.jobs.update_status(
-                job, status="COMPLETED", finished_at=datetime.now(timezone.utc)
+            finish = self.jobs.finish(
+                job.id,
+                claim.job.claim_generation,
+                status="COMPLETED",
+                items_total=len(cas_data["schemes"]),
+                items_processed=len(persisted_holdings),
+                items_failed=0,
             )
+            if not finish.finished or finish.job is None:
+                raise RuntimeError(f"Job ownership was lost before completion: {finish.reason}")
+            job = finish.job
 
             return PersistedSnapshot(
                 report=report,
