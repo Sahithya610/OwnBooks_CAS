@@ -79,6 +79,8 @@ def test_structured_formatter_omits_sensitive_messages_and_fields():
     handler = logging.StreamHandler(stream)
     handler.setFormatter(SafeStructuredFormatter())
     logger = logging.getLogger("health.sensitive_test")
+    original_level = logger.level
+    original_propagate = logger.propagate
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
     logger.propagate = False
@@ -97,6 +99,8 @@ def test_structured_formatter_omits_sensitive_messages_and_fields():
         )
     finally:
         logger.removeHandler(handler)
+        logger.setLevel(original_level)
+        logger.propagate = original_propagate
 
     output = stream.getvalue()
     payload = json.loads(output)
@@ -110,6 +114,10 @@ def test_structured_formatter_omits_sensitive_messages_and_fields():
 def test_configure_logging_does_not_add_duplicate_structured_handlers(monkeypatch):
     root_logger = logging.getLogger()
     original_level = root_logger.level
+    original_handlers = list(root_logger.handlers)
+    original_formatters = {
+        handler: handler.formatter for handler in original_handlers
+    }
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     try:
         first = configure_logging()
@@ -122,6 +130,16 @@ def test_configure_logging_does_not_add_duplicate_structured_handlers(monkeypatc
         assert len(own_handlers) == 1
         assert root_logger.level == logging.DEBUG
     finally:
+        # configure_logging() intentionally mutates process-wide logger state.
+        # Restore it so later caplog-based tests see the same handlers and
+        # formatters they had before this test.
+        for handler in list(root_logger.handlers):
+            if handler not in original_handlers:
+                root_logger.removeHandler(handler)
+        for handler in original_handlers:
+            if handler not in root_logger.handlers:
+                root_logger.addHandler(handler)
+            handler.setFormatter(original_formatters[handler])
         root_logger.setLevel(original_level)
 
 

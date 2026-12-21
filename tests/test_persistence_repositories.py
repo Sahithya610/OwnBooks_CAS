@@ -135,6 +135,10 @@ def test_transaction_dedupe_is_scoped_to_snapshot_holding(db_session):
     assert first.transactions[0].dedupe_key == second.transactions[0].dedupe_key
     assert db_session.scalar(select(func.count(Transaction.id))) == 2
     assert first.result.result_json == {"score": 1.25}
+    assert first.job.status == "COMPLETED"
+    assert second.job.status == "COMPLETED"
+    assert first.job.result is first.result
+    assert second.job.result is second.result
 
 
 def test_transaction_repository_rejects_duplicate_within_same_holding(db_session):

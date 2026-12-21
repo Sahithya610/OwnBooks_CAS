@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import os
+import logging
 from pathlib import Path
 from threading import Barrier
 from uuid import uuid4
@@ -678,6 +679,11 @@ def test_postgresql_job_migration_preserves_legacy_data_in_isolated_schema(
     schema_name = f"job_migration_test_{uuid4().hex}"
     admin_engine = create_engine(database_url, pool_pre_ping=True)
     scoped_engine = None
+    logger_disabled_states = {
+        logger: logger.disabled
+        for logger in logging.Logger.manager.loggerDict.values()
+        if isinstance(logger, logging.Logger)
+    }
     try:
         with admin_engine.begin() as connection:
             connection.execute(text(f'CREATE SCHEMA "{schema_name}"'))
@@ -825,6 +831,8 @@ def test_postgresql_job_migration_preserves_legacy_data_in_isolated_schema(
                 "3b6a1df9c42e"
             )
     finally:
+        for logger, was_disabled in logger_disabled_states.items():
+            logger.disabled = was_disabled
         if scoped_engine is not None:
             scoped_engine.dispose()
         with admin_engine.begin() as connection:
