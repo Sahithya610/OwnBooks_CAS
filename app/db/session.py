@@ -50,11 +50,3 @@ def get_db():
         db.close()
 
 
-# Initialize database tables
-def init_db():
-
-    from app.db import models
-
-    Base.metadata.create_all(bind=engine)
-
-    print("Database tables created successfully!")

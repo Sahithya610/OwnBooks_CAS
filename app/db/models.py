@@ -15,7 +15,9 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     JSON,
-    func
+    Index,
+    func,
+    text,
 )
 
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -46,7 +48,6 @@ class Report(Base):
     file_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
-        unique=True,
         index=True
     )
 
@@ -118,6 +119,62 @@ class Job(Base):
         default=0
     )
 
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    duration_seconds: Mapped[Decimal | None] = mapped_column(
+        Numeric(12, 3),
+        nullable=True,
+    )
+
+    items_total: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    items_processed: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    items_failed: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    recovery_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    last_recovered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    claim_generation: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
     error_code: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True
@@ -131,6 +188,11 @@ class Job(Base):
     started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True
+    )
+
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
 
     finished_at: Mapped[datetime | None] = mapped_column(
@@ -151,7 +213,7 @@ class Job(Base):
     __table_args__ = (
 
         CheckConstraint(
-            "status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED')",
+            "status IN ('PENDING', 'QUEUED', 'RUNNING', 'COMPLETED', 'PARTIAL', 'FAILED')",
             name="check_job_status"
         ),
 
@@ -159,6 +221,14 @@ class Job(Base):
             "attempts >= 0",
             name="check_job_attempts"
         ),
+
+        CheckConstraint(
+            "items_total >= 0 AND items_processed >= 0 AND items_failed >= 0 "
+            "AND recovery_count >= 0 AND claim_generation >= 0",
+            name="check_job_counts_nonnegative",
+        ),
+
+        UniqueConstraint("idempotency_key", name="uq_jobs_idempotency_key"),
 
     )
 
@@ -171,6 +241,8 @@ class Holding(Base):
 
     __tablename__ = "holdings"
     __table_args__ = (
+    CheckConstraint("opening_units IS NULL OR opening_units >= 0",
+                    name="check_holding_opening_units_nonnegative"),
     CheckConstraint("closing_units IS NULL OR closing_units >= 0",
                     name="check_holding_units_nonnegative"),
 
@@ -179,6 +251,7 @@ class Holding(Base):
 
     CheckConstraint("valuation IS NULL OR valuation >= 0",
                     name="check_holding_valuation_nonnegative"),
+    Index("ix_holdings_amc_scheme_code", "amc", "scheme_code"),
 )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -225,6 +298,11 @@ class Holding(Base):
         nullable=True
     )
 
+    opening_units: Mapped[Decimal | None] = mapped_column(
+        Numeric(20, 6),
+        nullable=True
+    )
+
     closing_nav: Mapped[Decimal | None] = mapped_column(
         Numeric(20, 6),
         nullable=True
@@ -258,9 +336,15 @@ class Transaction(Base):
 
     __tablename__ = "transactions"
     __table_args__ = (
+    UniqueConstraint("holding_id", "dedupe_key", name="uq_transactions_holding_dedupe"),
     CheckConstraint(
         "nav IS NULL OR nav >= 0",
         name="check_transaction_nav_nonnegative"
+    ),
+    Index(
+        "ix_transactions_holding_date",
+        "holding_id",
+        "txn_date"
     ),
 )
 
@@ -304,8 +388,7 @@ class Transaction(Base):
 
     dedupe_key: Mapped[str] = mapped_column(
         String(64),
-        nullable=False,
-        unique=True
+        nullable=False
     )
 
     holding: Mapped["Holding"] = relationship(
@@ -325,6 +408,12 @@ class ArbitrageFund(Base):
         "nav IS NULL OR nav >= 0",
         name="check_arbitrage_fund_nav_nonnegative"
     ),
+    Index(
+    "ix_arbitrage_funds_isin_nav_date",
+    "isin",
+    "nav_date"
+),
+    Index("ix_arbitrage_funds_amc_scheme_code", "amc", "scheme_code"),
 )
 
     id: Mapped[uuid.UUID] = mapped_column(
