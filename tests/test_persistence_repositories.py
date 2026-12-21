@@ -82,13 +82,16 @@ def test_job_repository_updates_status_and_exposes_result(db_session):
     report = ReportRepository(db_session).create_snapshot(**_report_values())
     repository = JobRepository(db_session)
     job = repository.create(report.id)
-    repository.update_status(
-        job,
+    claim = repository.claim(job.id)
+    assert claim.claimed
+    finished = repository.finish(
+        job.id,
+        claim.job.claim_generation,
         status="FAILED",
-        attempts=1,
         error_code="TEST_ERROR",
         error_message="Expected test failure",
     )
+    assert finished.finished
     db_session.flush()
 
     assert repository.get_by_id(job.id).status == "FAILED"
