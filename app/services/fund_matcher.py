@@ -1,6 +1,7 @@
 import csv
 import json
 import math
+import re
 from pathlib import Path
 
 from app.extraction.cas_validator import validate_financial_data
@@ -16,6 +17,58 @@ class InvalidCASDataError(FundMatcherError):
 
 class ReferenceDataError(FundMatcherError):
     """Raised when reference records cannot be read or validated."""
+
+
+class ReferenceMatchIndex:
+    """Validated reference lookup tables reusable across multiple CAS reports."""
+
+    def __init__(self, funds_by_isin, funds_by_scheme_code):
+        self.funds_by_isin = funds_by_isin
+        self.funds_by_scheme_code = funds_by_scheme_code
+
+
+_PLAN_MARKERS = (
+    "direct", "regular", "growth", "idcw", "dividend",
+    "reinvestment", "payout", "bonus",
+)
+
+
+def _normalize_scheme_code(value):
+    return value.strip().upper() if isinstance(value, str) else ""
+
+
+def _normalize_namespace(value):
+    return " ".join(value.casefold().split()) if isinstance(value, str) else ""
+
+
+def _plan_signature(record):
+    explicit_plan = record.get("plan")
+    source = explicit_plan if isinstance(explicit_plan, str) and explicit_plan.strip() else record.get("scheme_name")
+    if not isinstance(source, str):
+        return None
+
+    markers = tuple(
+        marker for marker in _PLAN_MARKERS
+        if re.search(rf"\b{re.escape(marker)}\b", source, re.IGNORECASE)
+    )
+    if markers:
+        return markers
+    if explicit_plan and source is explicit_plan:
+        normalized = " ".join(source.casefold().split())
+        return (normalized,) if normalized else None
+    return None
+
+
+def _metadata_conflict(cas_scheme, reference_fund):
+    cas_amc = cas_scheme.get("amc")
+    reference_amc = reference_fund.get("amc")
+    if cas_amc and reference_amc:
+        if " ".join(cas_amc.casefold().split()) != " ".join(reference_amc.casefold().split()):
+            return True
+
+    cas_plan = _plan_signature(cas_scheme)
+    reference_plan = _plan_signature(reference_fund)
+    return cas_plan is not None and reference_plan is not None and cas_plan != reference_plan
 
 
 def _require_json_safe(value, error_type, context):
@@ -42,7 +95,10 @@ def _validate_cas_structure(cas_data):
             raise InvalidCASDataError(
                 f"CAS scheme {scheme_index} must be a dictionary"
             )
-        for field in ("isin", "scheme_name", "scheme_code", "amc", "folio"):
+        for field in (
+            "isin", "scheme_name", "scheme_code", "scheme_code_namespace",
+            "plan", "amc", "folio",
+        ):
             value = scheme.get(field)
             if value is not None and not isinstance(value, str):
                 raise InvalidCASDataError(
@@ -173,6 +229,13 @@ def build_reference_index(reference_data):
                 )
             normalized_fund[normalized_key] = value.strip() if isinstance(value, str) else value
 
+        for field in ("scheme_code", "scheme_code_namespace", "amc", "plan", "scheme_name"):
+            value = normalized_fund.get(field)
+            if value is not None and not isinstance(value, str):
+                raise ReferenceDataError(
+                    f"Reference record {row_number} field '{field}' must be a string or null"
+                )
+
         missing_fields = {"isin", "nav"} - set(normalized_fund)
         if missing_fields:
             raise ReferenceDataError(
@@ -214,8 +277,49 @@ def build_reference_index(reference_data):
     return fund_lookup
 
 
-def match_funds(cas_data, reference_data=None):
+def _build_scheme_code_index(reference_index):
+    """Index only reference codes with an explicit, nonempty namespace."""
+    code_index = {}
+    for fund in reference_index.values():
+        code = _normalize_scheme_code(fund.get("scheme_code"))
+        namespace = _normalize_namespace(fund.get("scheme_code_namespace"))
+        if not code or not namespace:
+            continue
+
+        key = (namespace, code)
+        code_index.setdefault(key, []).append(fund)
+    return code_index
+
+
+def build_reference_match_index(reference_data):
+    """Validate reference records and prepare both exact-match indexes once."""
+    try:
+        isin_index = build_reference_index(reference_data)
+    except ReferenceDataError:
+        raise
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ReferenceDataError("Reference data is malformed") from exc
+    return ReferenceMatchIndex(isin_index, _build_scheme_code_index(isin_index))
+
+
+def load_default_reference_data():
+    """Load the matcher's bundled reference CSV."""
+    csv_path = (
+        Path(__file__).resolve().parents[2]
+        / "data"
+        / "sample"
+        / "arbitrage.csv"
+    )
+    return load_reference_data(csv_path)
+
+
+def match_funds(cas_data, reference_data=None, *, reference_index=None):
     """Match CAS schemes against supplied reference rows or the sample CSV."""
+    if reference_data is not None and reference_index is not None:
+        raise ValueError("Supply reference_data or reference_index, not both")
+    if reference_index is not None and not isinstance(reference_index, ReferenceMatchIndex):
+        raise TypeError("reference_index must be built by build_reference_match_index")
+
     _validate_cas_structure(cas_data)
     schemes = cas_data["schemes"]
     if not schemes:
@@ -227,42 +331,57 @@ def match_funds(cas_data, reference_data=None):
             "unmatched_count": 0,
         }
 
-    if reference_data is None:
-        csv_path = (
-            Path(__file__).resolve().parents[2]
-            / "data"
-            / "sample"
-            / "arbitrage.csv"
-        )
-        reference_data = load_reference_data(csv_path)
+    if reference_index is None:
+        if reference_data is None:
+            reference_data = load_default_reference_data()
+        reference_index = build_reference_match_index(reference_data)
 
-    try:
-        fund_lookup = build_reference_index(reference_data)
-    except ReferenceDataError:
-        raise
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ReferenceDataError("Reference data is malformed") from exc
+    fund_lookup = reference_index.funds_by_isin
+    scheme_code_lookup = reference_index.funds_by_scheme_code
     empty_reference_data = not fund_lookup
     matched = []
     unmatched = []
 
     for scheme in schemes:
         isin = str(scheme.get("isin") or "").strip().upper()
-        if isin not in fund_lookup:
-            if not isin:
-                reason = "missing_isin"
-            elif empty_reference_data:
-                reason = "empty_reference_data"
-            else:
-                reason = "isin_not_found"
+        match_method = "ISIN"
+        reference_fund = fund_lookup.get(isin) if isin else None
+        reason = None
 
+        # A present but unmatched ISIN is authoritative: scheme code must not
+        # override it. Scheme-code matching is only a fallback for absent ISINs.
+        if reference_fund is None:
+            code = _normalize_scheme_code(scheme.get("scheme_code"))
+            namespace = _normalize_namespace(scheme.get("scheme_code_namespace"))
+            if not fund_lookup:
+                reason = "empty_reference_data"
+            elif isin:
+                reason = "isin_not_found"
+            elif not code:
+                reason = "missing_isin"
+            elif not namespace:
+                reason = "scheme_code_namespace_missing"
+            else:
+                code_matches = scheme_code_lookup.get((namespace, code), [])
+                if len(code_matches) > 1:
+                    raise ReferenceDataError(
+                        f"Ambiguous scheme code {code!r} in namespace {namespace!r}"
+                    )
+                if not code_matches:
+                    reason = "scheme_code_not_found"
+                elif _metadata_conflict(scheme, code_matches[0]):
+                    reason = "scheme_code_metadata_conflict"
+                else:
+                    reference_fund = code_matches[0]
+                    match_method = "SCHEME_CODE"
+
+        if reference_fund is None:
             unmatched_scheme = dict(scheme)
             unmatched_scheme["match_status"] = "UNMATCHED"
             unmatched_scheme["match_reason"] = reason
             unmatched.append(unmatched_scheme)
             continue
 
-        reference_fund = fund_lookup[isin]
         try:
             cas_nav = float(scheme["nav"])
             if not math.isfinite(cas_nav) or cas_nav <= 0:
@@ -274,7 +393,7 @@ def match_funds(cas_data, reference_data=None):
 
         reference_nav = reference_fund["nav"]
         matched.append({
-            "match_method": "ISIN",
+            "match_method": match_method,
             "match_status": "MATCHED",
             "cas_scheme": scheme,
             "reference_fund": reference_fund,

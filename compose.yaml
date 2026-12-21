@@ -1,0 +1,12 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ownbooks-cas:1.2
+    container_name: ownbooks-cas
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      CAS_SCHEDULER_ENABLED: "false"
+    restart: unless-stopped

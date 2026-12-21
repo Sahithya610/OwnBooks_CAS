@@ -63,6 +63,7 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
     tmp_path, monkeypatch, password, expected_status, expected_detail
 ):
     import app.main as api
+    from app.services import cas_processor
 
     pdf_path = _password_pdf(tmp_path)
     pdf_content = pdf_path.read_bytes()
@@ -73,10 +74,10 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
         temporary_paths.append(path)
         return real_reader(path, password=password)
 
-    monkeypatch.setattr(api, "extract_text_from_pdf", recording_reader)
-    monkeypatch.setattr(api, "match_funds", lambda cas_data: {"matched": []})
-    monkeypatch.setattr(api, "analyze_transactions", lambda cas_data: {"analyzed": True})
-    monkeypatch.setattr(api, "identify_switch_candidates", lambda cas_data, result: [])
+    monkeypatch.setattr(cas_processor, "extract_text_from_pdf", recording_reader)
+    monkeypatch.setattr(cas_processor, "match_funds", lambda cas_data: {"matched": []})
+    monkeypatch.setattr(cas_processor, "analyze_transactions", lambda cas_data: {"analyzed": True})
+    monkeypatch.setattr(cas_processor, "identify_switch_candidates", lambda cas_data, result: [])
 
     files = {"file": ("protected.pdf", pdf_content, "application/pdf")}
     form_data = {} if password is None else {"password": password}
@@ -95,14 +96,15 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
 
 def test_upload_endpoint_remains_compatible_with_unencrypted_pdfs(tmp_path, monkeypatch):
     import app.main as api
+    from app.services import cas_processor
 
     pdf_path = next(
         pdf for pdf, _ in generate_dataset(tmp_path)
         if pdf.stem == "cas_demo"
     )
-    monkeypatch.setattr(api, "match_funds", lambda cas_data: {"matched": []})
-    monkeypatch.setattr(api, "analyze_transactions", lambda cas_data: {"analyzed": True})
-    monkeypatch.setattr(api, "identify_switch_candidates", lambda cas_data, result: [])
+    monkeypatch.setattr(cas_processor, "match_funds", lambda cas_data: {"matched": []})
+    monkeypatch.setattr(cas_processor, "analyze_transactions", lambda cas_data: {"analyzed": True})
+    monkeypatch.setattr(cas_processor, "identify_switch_candidates", lambda cas_data, result: [])
 
     with TestClient(api.app) as client:
         response = client.post(

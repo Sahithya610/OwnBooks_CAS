@@ -124,7 +124,7 @@ def test_same_isin_in_multiple_folios_keeps_each_cas_holding():
 @pytest.mark.parametrize(
     "scheme,reference_data,reason",
     [
-        (_cas_scheme(isin="", folio="FOL-MISSING"), [{"isin": "OTHER", "nav": 1}], "missing_isin"),
+        ({**_cas_scheme(isin="", folio="FOL-MISSING"), "scheme_code": None}, [{"isin": "OTHER", "nav": 1}], "missing_isin"),
         (_cas_scheme(isin="UNKNOWN", folio="FOL-UNKNOWN"), [{"isin": "OTHER", "nav": 1}], "isin_not_found"),
         (_cas_scheme(isin="UNKNOWN", folio="FOL-EMPTY"), [], "empty_reference_data"),
     ],
@@ -185,7 +185,7 @@ def test_mixed_holdings_match_exactly_with_1500_reference_records_and_json_safet
         _cas_scheme(isin=f"MISSING{index:04d}", folio=f"UNMATCHED-{index}")
         for index in range(299)
     )
-    schemes.append(_cas_scheme(isin=None, folio="MISSING-ISIN"))
+    schemes.append({**_cas_scheme(isin=None, folio="MISSING-ISIN"), "scheme_code": None})
     cas_data = {"schemes": schemes}
 
     result = match_funds(cas_data, reference_data=reference_data)
@@ -233,4 +233,161 @@ def test_non_finite_extra_values_are_rejected_before_json_output():
             {"schemes": [_cas_scheme()]},
             reference_data=[{"isin": "TEST001", "nav": 12.5, "extra": float("nan")}],
         )
+
+
+def test_scheme_code_match_requires_shared_namespace_and_preserves_folio():
+    cas_scheme = {
+        **_cas_scheme(isin=None, folio="FOL-CODE", nav=12.5),
+        "scheme_code": " code-42 ",
+        "scheme_code_namespace": "Example Catalog v1",
+        "amc": "Example AMC",
+        "scheme_name": "Example Fund - Direct Growth",
+        "plan": "Direct Growth",
+    }
+    reference_data = [{
+        "isin": "REF-CODE-42",
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": " example catalog v1 ",
+        "amc": "Example AMC",
+        "scheme_name": "Example Fund Direct Growth",
+        "plan": "Direct Growth",
+        "nav": 12.0,
+    }]
+    cas_before = copy.deepcopy(cas_scheme)
+    reference_before = copy.deepcopy(reference_data)
+
+    result = match_funds({"schemes": [cas_scheme]}, reference_data=reference_data)
+
+    assert result["matched_count"] == 1
+    matched = result["matched"][0]
+    assert matched["match_method"] == "SCHEME_CODE"
+    assert matched["match_status"] == "MATCHED"
+    assert matched["cas_scheme"]["folio"] == "FOL-CODE"
+    assert matched["reference_fund"]["isin"] == "REF-CODE-42"
+    assert matched["nav_comparison"]["difference"] == 0.5
+    assert cas_scheme == cas_before
+    assert reference_data == reference_before
+
+
+def test_conflicting_present_isin_is_never_overridden_by_matching_scheme_code():
+    cas_scheme = {
+        **_cas_scheme(isin="CAS-ISIN-DOES-NOT-MATCH"),
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+        "amc": "Example AMC",
+    }
+    reference_data = [{
+        "isin": "REFERENCE-ISIN",
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+        "amc": "Example AMC",
+        "nav": 12.0,
+    }]
+
+    result = match_funds({"schemes": [cas_scheme]}, reference_data=reference_data)
+
+    assert result["matched"] == []
+    assert result["unmatched_count"] == result["total_schemes"] == 1
+    assert result["unmatched"][0]["match_reason"] == "isin_not_found"
+
+
+def test_duplicate_scheme_codes_are_ambiguous_only_when_fallback_is_needed():
+    reference_data = [
+        {
+            "isin": "REF-1", "scheme_code": "CODE-42",
+            "scheme_code_namespace": "catalog-v1", "nav": 10,
+        },
+        {
+            "isin": "REF-2", "scheme_code": "CODE-42",
+            "scheme_code_namespace": "catalog-v1", "nav": 11,
+        },
+    ]
+    missing_isin_scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+    }
+
+    with pytest.raises(ValueError, match="Ambiguous scheme code"):
+        match_funds({"schemes": [missing_isin_scheme]}, reference_data=reference_data)
+
+    # Exact ISIN remains primary and does not require resolving an unused code.
+    exact_isin_scheme = _cas_scheme(isin="REF-1")
+    result = match_funds({"schemes": [exact_isin_scheme]}, reference_data=reference_data)
+    assert result["matched_count"] == 1
+    assert result["matched"][0]["match_method"] == "ISIN"
+
+
+@pytest.mark.parametrize(
+    "cas_overrides,reference_overrides",
+    [
+        ({"amc": "Different AMC"}, {"amc": "Example AMC"}),
+        (
+            {"scheme_name": "Example Fund - Regular Growth", "plan": "Regular Growth"},
+            {"scheme_name": "Example Fund - Direct Growth", "plan": "Direct Growth"},
+        ),
+    ],
+)
+def test_scheme_code_match_rejects_amc_or_plan_conflicts(cas_overrides, reference_overrides):
+    cas_scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+        "amc": "Example AMC",
+        "scheme_name": "Example Fund - Direct Growth",
+        **cas_overrides,
+    }
+    reference = {
+        "isin": "REF-42",
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+        "amc": "Example AMC",
+        "scheme_name": "Example Fund - Direct Growth",
+        "nav": 12.0,
+        **reference_overrides,
+    }
+
+    result = match_funds({"schemes": [cas_scheme]}, reference_data=[reference])
+
+    assert result["matched"] == []
+    assert result["unmatched"][0]["match_reason"] == "scheme_code_metadata_conflict"
+
+
+def test_scheme_code_without_namespace_or_identifier_is_not_used_as_a_match():
+    reference_data = [{
+        "isin": "REF-42",
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+        "nav": 12.0,
+    }]
+    cas_data = {"schemes": [
+        {**_cas_scheme(isin=None), "scheme_code": "CODE-42"},
+        {**_cas_scheme(isin=None, folio="FOL-NO-IDS"), "scheme_code": None},
+    ]}
+
+    result = match_funds(cas_data, reference_data=reference_data)
+
+    assert result["matched"] == []
+    assert [row["match_reason"] for row in result["unmatched"]] == [
+        "scheme_code_namespace_missing", "missing_isin",
+    ]
+
+
+def test_scheme_code_from_a_different_namespace_does_not_match():
+    cas_scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v1",
+    }
+    reference_data = [{
+        "isin": "REF-42",
+        "scheme_code": "CODE-42",
+        "scheme_code_namespace": "catalog-v2",
+        "nav": 12.0,
+    }]
+
+    result = match_funds({"schemes": [cas_scheme]}, reference_data=reference_data)
+
+    assert result["matched"] == []
+    assert result["unmatched"][0]["match_reason"] == "scheme_code_not_found"
 

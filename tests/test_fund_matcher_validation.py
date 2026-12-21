@@ -117,6 +117,7 @@ def test_upload_hides_reference_failure_details_and_skips_downstream(
     tmp_path, monkeypatch
 ):
     import app.main as api
+    from app.services import cas_processor
     from scripts.make_synthetic_cas import generate_dataset
 
     pdf_path = next(
@@ -130,9 +131,9 @@ def test_upload_hides_reference_failure_details_and_skips_downstream(
     def downstream_must_not_run(*args, **kwargs):
         pytest.fail("Downstream analysis ran after a reference data failure")
 
-    monkeypatch.setattr(api, "match_funds", reference_failure)
-    monkeypatch.setattr(api, "analyze_transactions", downstream_must_not_run)
-    monkeypatch.setattr(api, "identify_switch_candidates", downstream_must_not_run)
+    monkeypatch.setattr(cas_processor, "match_funds", reference_failure)
+    monkeypatch.setattr(cas_processor, "analyze_transactions", downstream_must_not_run)
+    monkeypatch.setattr(cas_processor, "identify_switch_candidates", downstream_must_not_run)
 
     with TestClient(api.app) as client:
         response = client.post(

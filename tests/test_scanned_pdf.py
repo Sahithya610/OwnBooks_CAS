@@ -50,15 +50,16 @@ def test_mixed_text_and_scanned_pages_are_rejected(tmp_path):
 
 def test_upload_endpoint_rejects_scanned_pdf_before_analysis(tmp_path, monkeypatch):
     import app.main as api
+    from app.services import cas_processor
 
     scanned_pdf = _generated_scanned_pdf(tmp_path)
 
     def financial_stage_must_not_run(*args, **kwargs):
         raise AssertionError("Scanned PDF reached downstream financial processing")
 
-    monkeypatch.setattr(api, "match_funds", financial_stage_must_not_run)
-    monkeypatch.setattr(api, "analyze_transactions", financial_stage_must_not_run)
-    monkeypatch.setattr(api, "identify_switch_candidates", financial_stage_must_not_run)
+    monkeypatch.setattr(cas_processor, "match_funds", financial_stage_must_not_run)
+    monkeypatch.setattr(cas_processor, "analyze_transactions", financial_stage_must_not_run)
+    monkeypatch.setattr(cas_processor, "identify_switch_candidates", financial_stage_must_not_run)
 
     with TestClient(app) as client:
         response = client.post(

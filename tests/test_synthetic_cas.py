@@ -214,10 +214,12 @@ def test_parser_and_validator_on_supported_layouts(tmp_path, fixture, expected_e
 
 
 def test_known_unsupported_cases_are_reported_in_expectations():
-    generated = generate_dataset()
-    expectations = {expected.stem.removesuffix(".expected"): json.loads(expected.read_text(encoding="utf-8"))
-                    for _, expected in generated}
-    unsupported = {name for name, case in expectations.items() if case["parser_support"] == "known_unsupported"}
+    cases = build_cases()
+    unsupported = {
+        name
+        for name, case in cases.items()
+        if case["parser_support"] == "known_unsupported"
+    }
     assert unsupported == {
         "cas_scanned",
     }
