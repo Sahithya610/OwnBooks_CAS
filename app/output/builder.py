@@ -186,15 +186,45 @@ def _map_scheme(scheme, matched_rows, unmatched_rows, analysis_summaries, statem
         source=reference_fund.get("source"),
     )
 
-    comparison = ComparisonSchema()
+    comparison_values = {"fields": []}
     if isinstance(nav_comparison, dict):
-        comparison = ComparisonSchema(fields=[ComparisonFieldSchema(
-            field="nav",
-            cas=_number(nav_comparison.get("cas_nav"), "comparison.cas_nav"),
-            arbitrage=_number(nav_comparison.get("reference_nav"), "comparison.reference_nav"),
-            difference=_number(nav_comparison.get("difference"), "comparison.difference"),
-            equal=None,
-        )])
+        comparison_values["fields"] = [
+            ComparisonFieldSchema(
+                field="nav",
+                cas=_number(nav_comparison.get("cas_nav"), "comparison.cas_nav"),
+                arbitrage=_number(
+                    nav_comparison.get("reference_nav"), "comparison.reference_nav"
+                ),
+                difference=_number(
+                    nav_comparison.get("difference"), "comparison.difference"
+                ),
+                equal=None,
+            )
+        ]
+    nav_result = matched.get("nav_comparison_result") if matched is not None else None
+    if isinstance(nav_result, dict):
+        comparison_values.update({
+            "status": nav_result.get("status"),
+            "freshness": nav_result.get("freshness"),
+            "cas_date": nav_result.get("cas_date"),
+            "reference_date": nav_result.get("reference_date"),
+            "reference_age_business_days": nav_result.get(
+                "reference_age_business_days"
+            ),
+            "absolute_difference": _number(
+                nav_result.get("absolute_difference"),
+                "comparison.absolute_difference",
+            ),
+            "percentage_difference": _number(
+                nav_result.get("percentage_difference"),
+                "comparison.percentage_difference",
+            ),
+            "tolerance": _number(
+                nav_result.get("tolerance"), "comparison.tolerance"
+            ),
+            "reason": nav_result.get("reason"),
+        })
+    comparison = ComparisonSchema(**comparison_values)
 
     return SchemeSchema(
         amc_name=scheme.get("amc"),

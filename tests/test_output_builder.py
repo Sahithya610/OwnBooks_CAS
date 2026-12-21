@@ -100,6 +100,75 @@ def test_builder_maps_valid_response_and_serializes_decimals_as_json_numbers():
     assert "ABCDE1234F" not in json.dumps(payload)
 
 
+@pytest.mark.parametrize(
+    "status",
+    [
+        "MATCHED", "DIFFERENCE_FOUND", "STALE_REFERENCE", "REFERENCE_NOT_FOUND",
+        "DATE_MISMATCH", "SOURCE_CONFLICT", "INVALID_DATA",
+    ],
+)
+def test_builder_maps_structured_nav_comparison_statuses(status):
+    raw = _processing_result()
+    raw["matching_result"]["matched"][0]["nav_comparison_result"] = {
+        "status": status,
+        "freshness": "ACCEPTABLE",
+        "cas_nav": "10.5",
+        "reference_nav": "10.25",
+        "cas_date": "2026-12-15",
+        "reference_date": "2026-12-14",
+        "reference_age_business_days": 1,
+        "absolute_difference": "0.25",
+        "percentage_difference": "2.439024390243902439024390244",
+        "tolerance": "0.01",
+        "reason": "review result",
+    }
+
+    comparison = build_cas_response(raw).schemes[0].comparison
+
+    assert comparison.status == status
+    assert comparison.freshness == "ACCEPTABLE"
+    assert comparison.cas_date == "2026-12-15"
+    assert comparison.reference_date == "2026-12-14"
+    assert comparison.reference_age_business_days == 1
+    assert comparison.absolute_difference == 0.25
+    assert comparison.percentage_difference == pytest.approx(2.4390243902439024)
+    assert comparison.tolerance == 0.01
+    assert comparison.reason == "review result"
+
+
+def test_builder_handles_missing_structured_nav_result_and_serializes_it():
+    raw = _processing_result()
+    response = build_cas_response(raw)
+    payload = response.model_dump(mode="json")
+
+    assert response.schemes[0].comparison.status is None
+    assert response.schemes[0].comparison.fields[0].difference == 0.25
+    assert json.loads(json.dumps(payload))["schemes"][0]["comparison"]["status"] is None
+
+
+def test_builder_maps_json_compatible_structured_nav_result():
+    raw = _processing_result()
+    raw["matching_result"]["matched"][0]["nav_comparison_result"] = {
+        "status": "DIFFERENCE_FOUND",
+        "freshness": "CURRENT",
+        "cas_nav": "10.5",
+        "reference_nav": "10.25",
+        "cas_date": "2026-12-15",
+        "reference_date": "2026-12-15",
+        "reference_age_business_days": 0,
+        "absolute_difference": "0.25",
+        "percentage_difference": "2.439024390243902439024390244",
+        "tolerance": "0.01",
+        "reason": None,
+    }
+
+    payload = build_cas_response(raw).model_dump(mode="json")
+    encoded = json.dumps(payload)
+
+    assert '"status": "DIFFERENCE_FOUND"' in encoded
+    assert payload["schemes"][0]["comparison"]["reference_date"] == "2026-12-15"
+
+
 @pytest.mark.parametrize("method", ["SCHEME_CODE", "FUZZY_NAME"])
 def test_builder_preserves_supported_match_methods(method):
     response = build_cas_response(_processing_result(match_method=method))

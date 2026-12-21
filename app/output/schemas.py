@@ -72,6 +72,18 @@ class ComparisonSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     fields: list[ComparisonFieldSchema] = Field(default_factory=list)
+    status: Literal[
+        "MATCHED", "DIFFERENCE_FOUND", "STALE_REFERENCE", "REFERENCE_NOT_FOUND",
+        "DATE_MISMATCH", "SOURCE_CONFLICT", "INVALID_DATA",
+    ] | None = None
+    freshness: Literal["CURRENT", "ACCEPTABLE", "STALE_WARNING", "STALE"] | None = None
+    cas_date: str | None = None
+    reference_date: str | None = None
+    reference_age_business_days: int | None = None
+    absolute_difference: float | None = None
+    percentage_difference: float | None = None
+    tolerance: float | None = None
+    reason: str | None = None
 
 
 class ChangeSchema(BaseModel):

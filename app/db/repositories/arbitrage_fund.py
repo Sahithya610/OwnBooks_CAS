@@ -5,9 +5,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import ArbitrageFund
+from app.arbitrage.reference_errors import ReferenceNAVConflictError
 
 
-class ArbitrageReferenceConflictError(ValueError):
+class ArbitrageReferenceConflictError(ReferenceNAVConflictError, ValueError):
     """Raised when the latest eligible date has competing source records."""
 
     def __init__(self, isin: str, nav_date: date, records: list[ArbitrageFund]):
