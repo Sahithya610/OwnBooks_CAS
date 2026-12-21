@@ -1,5 +1,6 @@
 import logging
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -74,6 +75,10 @@ def test_scheduler_manual_execution_uses_injected_providers_and_logs_counts(capl
         result = scheduler.run_now()
 
     assert result["summary"]["successful_reports"] == 1
+    assert result["summary"]["job_id"]
+    assert result["summary"]["execution_date"]
+    assert result["summary"]["processing_duration_seconds"] >= 0
+    assert result["summary"]["individual_results"] == []
     assert captured == {"reports": reports, "reference_data": references}
     completed = next(record for record in caplog.records if record.event == "cas_batch_completed")
     assert completed.total_reports == 1
@@ -164,3 +169,31 @@ def test_manual_executions_cannot_overlap():
     thread.join(timeout=3)
     assert not thread.is_alive()
     assert len(first_result) == 1
+
+
+def test_local_providers_supply_existing_fixtures_and_reference_csv():
+    from app.services.daily_cas_workflow import (
+        LocalArbitrageCSVProvider,
+        LocalSyntheticCASReportsProvider,
+    )
+
+    reports = LocalSyntheticCASReportsProvider(fixtures=["cas_demo", "cas_password_protected"])()
+    references = LocalArbitrageCSVProvider()()
+
+    assert [report["filename"] for report in reports] == [
+        "cas_demo.pdf", "cas_password_protected.pdf"
+    ]
+    assert all(Path(report["pdf_path"]).is_file() for report in reports)
+    assert "password" in reports[1]
+    assert references and all(row.get("isin") and row.get("nav") for row in references)
+
+
+def test_default_local_daily_workflow_runs_batch_and_returns_summary():
+    from app.services.daily_cas_workflow import build_local_daily_scheduler
+
+    result = build_local_daily_scheduler(fixtures=["cas_demo"]).run_now()
+
+    assert result["summary"]["total_reports"] == 1
+    assert result["summary"]["successful_reports"] == 1
+    assert result["summary"]["failed_reports"] == 0
+    assert result["summary"]["individual_results"][0]["job"]["job_id"]
