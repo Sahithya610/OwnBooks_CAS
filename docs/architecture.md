@@ -38,11 +38,12 @@ The upload API currently uses only the bundled sample reference CSV. Direct proc
 | Structured logs | Implemented for application events | Allowlisted JSON fields; avoids CAS values, PANs, investor names, passwords, and raw exception messages. Reverse proxies must also avoid request-body logging. |
 | Batch processing | Implemented as an in-process Python service | Independent report results, one reference index per batch, JSON-safe summary, and generated temporary files for byte inputs. No batch HTTP endpoint. |
 | Scheduler | Implemented as an opt-in service, not wired at application startup | APScheduler supports injected providers, manual run, one in-process execution lock, and graceful lifecycle. It does not collect data. |
-| Idempotency and tracking | Partially implemented | Atomic claims and job states in `InMemoryJobStore`; successful duplicate replay and failed-job retry. Nothing persists across process restart or is shared across workers. |
-| Database | Partially implemented, not on request path | SQLAlchemy models and Alembic migration scripts exist and database tests use isolated SQLite by default. There is no persistence repository/adapter wired into CAS processing, batch jobs, or matching. |
-| Pydantic response builder | Pending | `app/output/schemas.py` has models, but `app/output/builder.py` is empty and the HTTP endpoint returns its existing dictionary envelope without schema validation. |
-| Normalization | Partial and not integrated | `normalize_cas_data` makes shallow copies and adds `normalized_scheme_name`; no upload/batch caller uses it. |
-| Production arbitrage collection/comparison | Pending | No daily external data provider, production-grade reference feed, comparison/change pipeline, or real-world compatibility evidence. |
+| Idempotency and tracking | Partially implemented | `InMemoryJobStore` provides in-process claims and retries. `DatabaseJobStore` can persist job claims and results across process restarts when supplied to a workflow; not every processing workflow is configured to use it. |
+| Database | Implemented persistence components; API integration is incomplete | SQLAlchemy models, repositories, `PersistenceAdapter`, and `DatabaseJobStore` exist. The upload route does not use database-backed historical snapshot retrieval or change detection. |
+| Pydantic response builder | Implemented for v2 | `app/output/schemas.py` and `app/output/builder.py` define and validate the standardized response used by `/v2/reports/upload`. The legacy upload route retains its raw processing response. |
+| Normalization | Implemented helpers; processor integration is incomplete | `app/normalization/normalize.py` provides field and CAS-data normalization. The active `process_cas_pdf()` flow does not call `normalize_cas_data()`. |
+| Arbitrage reference and NAV comparison | Implemented components; production integration is incomplete | Reference loading/repository support and the standalone Decimal comparator exist. There is no verified production NAV feed or integrated as-of comparison in the upload flow. |
+| Historical change detection | Pure detector implemented; database/API integration pending | `app/changes/detector.py` compares supplied report snapshots. Snapshot retrieval and response/API integration are not implemented. |
 | PMS authentication/authorization | Pending contract | No authentication or tenant authorization is defined. Do not expose publicly until PMS identity, roles, tenant isolation, and audit contract are agreed and deployed. |
 
 The end-to-end tests exercise 12 **synthetic** fixtures. Eight are accepted as valid CAS, three return HTTP 200 with validation failures and skipped downstream outputs, and the scanned fixture is rejected with HTTP 400/OCR-required. Passing these cases is not evidence of real provider compatibility.
@@ -59,10 +60,12 @@ The end-to-end tests exercise 12 **synthetic** fixtures. Eight are accepted as v
 | Extraction and validation | `app/extraction/` | PDF reader, parser, validator, canonical transaction type mapping. |
 | Fund matching | `app/services/fund_matcher.py` | Active implementation and sample CSV loader. |
 | Transaction/switch outputs | `app/services/transaction_analyzer.py`, `app/services/switch_analyzer.py` | Active service implementations. |
-| Pydantic response types | `app/output/schemas.py` | Present but incompatible in field/type shape with current upload output and not applied. |
-| Database | `app/db/models.py`, `app/db/session.py`, `migrations/` | Models and migration history only; no repositories or pipeline adapter. |
+| Standardized output | `app/output/schemas.py`, `app/output/builder.py` | Validated v2 response contract and builder; no historical detector result mapping yet. |
+| Reference NAV comparison | `app/arbitrage/`, `app/comparison/comparator.py` | Reference repository/loading and pure comparator; processor integration and production feed remain pending. |
+| Historical changes | `app/changes/detector.py` | Pure snapshot-to-snapshot detector; no database snapshot selector or API integration. |
+| Database | `app/db/models.py`, `app/db/repositories/`, `app/db/persistence.py`, `app/services/database_job_store.py` | Models, repositories, persistence adapter and job store exist. They do not yet supply prior snapshots to the historical detector or wire it into the upload response. |
 
-The following modules are currently empty placeholders: `app/api/routes.py`, `app/pipeline.py`, `app/output/builder.py`, `app/config.py`, `app/arbitrage/loader.py`, `app/matching/matcher.py`, `app/comparison/comparator.py`, `app/changes/detector.py`, `app/identification/fund_identifier.py`, `app/ingestion/store.py`, `app/ingestion/validate.py`, and `app/core/errors.py`. `app/core/logging.py` is also empty; the active implementation is `app/logging_config.py`. These names should not be treated as active capabilities. They overlap conceptually with active service code if later filled in, so ownership should be agreed before adding parallel implementations.
+The following modules remain empty placeholders: `app/api/routes.py`, `app/pipeline.py`, `app/config.py`, `app/ingestion/store.py`, `app/ingestion/validate.py`, and `app/core/errors.py`. `app/core/logging.py` is empty; active logging configuration is in `app/logging_config.py`. The normalization, identification, matching, reference data, comparator, response builder, and change detector modules listed elsewhere in this document are implemented components, though some are not integrated into the request path.
 
 There are also multiple configuration ownership points: database settings live in `app/db/session.py`, scheduler settings in `app/scheduler.py`, upload size in `app/upload_security.py`, and log level in `app/logging_config.py`; `app/config.py` is empty. No shared settings object currently unifies them.
 
@@ -73,30 +76,31 @@ There are also multiple configuration ownership points: database settings live i
 - `app/services/fund_matcher.py` is the active loader, validator, exact matcher, and scheme-code matcher. Do not add a second implementation to the currently empty `app/arbitrage/loader.py`, `app/matching/matcher.py`, or `app/identification/fund_identifier.py` without defining which interface owns each concern.
 - There is no configured lint/unused-import tool in `requirements.txt`; the findings above are the concrete unused/debug items found during this review, not a claim that a repository-wide linter is clean.
 
+## Historical change detector
+
+`app/changes/detector.py` is a pure Python component. It has no database, API, or file-system dependency. Callers construct frozen `ReportSnapshot` and `HoldingSnapshot` dataclasses and pass the current snapshot and an optional previous snapshot to `detect_historical_changes()`; the function returns a structured `ChangeDetectionResult` containing typed holding changes and warnings.
+
+Holding identity is the pair `(normalized folio_hash, normalized ISIN)`. ISIN uses the project normalization helper; folio hashes are trimmed and case-folded. Scheme code, scheme name, and AMC are not fallback identity keys. Duplicate keys and incomplete identity keys produce `AMBIGUOUS_MATCH` results with the affected holding IDs rather than guessed pairings.
+
+Unit comparisons use finite `Decimal` values. A uniquely matched holding can be reported as `UNITS_INCREASED`, `UNITS_DECREASED`, `UNITS_UNCHANGED`, or `UNITS_UNAVAILABLE` when either units value is missing. A complete first report classifies uniquely identified holdings as new. An incomplete first report does not classify holdings as new. An incomplete previous snapshot stops comparison; an incomplete current snapshot allows matched-unit comparisons but suppresses new/removed classifications. Complete snapshots can produce `NEW_HOLDING` and `REMOVED_HOLDING` outcomes.
+
+The detector does not retrieve snapshots from the database, choose the previous report, or populate API responses. Database snapshot retrieval and API integration are not yet implemented.
+
 ## PMS integration contract
 
-PMS can currently call `POST /reports/upload` using multipart `file` and optional `password`, then consume the raw response envelope documented in [API.md](API.md). The response contains investor identifiers and detailed holdings/transactions. PMS must store/handle it as sensitive data. TLS, caller authentication, tenant authorization, request limits, and audit behavior must be supplied by an agreed integration layer; none is present in this service.
+PMS can call `POST /reports/upload` for the raw processing envelope or `POST /v2/reports/upload` for the standardized response. The legacy response contains investor identifiers and detailed holdings/transactions. PMS must store/handle it as sensitive data. TLS, caller authentication, tenant authorization, request limits, and audit behavior must be supplied by an agreed integration layer; none is present in this service.
 
-There is no upload endpoint parameter for reference data, no batch HTTP endpoint, no job lookup endpoint, and no database-backed report retrieval endpoint. The FastAPI response is not the `CASResponseSchema` shape.
+There is no upload endpoint parameter for reference data, no batch HTTP endpoint, no job lookup endpoint, and no database-backed historical report retrieval endpoint. The legacy FastAPI response is raw; the v2 endpoint validates and returns `CASResponseSchema`.
 
-## Member 2 integration interface
+## Member 2 integration boundaries
 
-Current interface gaps to resolve with Member 2 before enabling the final JSON builder:
+The normalization helpers, fund matcher, NAV comparator, standardized response builder, and pure historical detector are separate components. The v2 response builder is integrated at the API boundary, but the standalone NAV comparator is not called by `process_cas_pdf()`. The historical detector has no database snapshot loader and its `ChangeDetectionResult` is not mapped into the response schema. The processor also does not assign stable report/processing IDs or an opaque investor reference; callers may provide those to the output builder.
 
-1. Agree on the normalization call location and function contract. Existing `normalize_cas_data(cas_data)` is not used by the API and currently expects a `schemes` list.
-2. Agree on an adapter from the raw process result (`filename`, `cas_data`, `errors`, `is_valid`, `matching_result`, `transaction_analysis`, `switch_analysis`) to `CASResponseSchema` via a builder.
-3. Reconcile field names: parser uses `amc`, `nav`, `opening_units`, and `folio`; schema expects `amc_name`, nested `cas.closing_nav`, and currently has no opening balance field.
-4. Reconcile types: parser and analyzer use numeric floats/integers and nulls; `TransactionSchema` and `CASDetailsSchema` currently declare financial values as strings.
-5. Reconcile match vocabulary: active matcher returns `ISIN` or `SCHEME_CODE` plus `match_status`/`match_reason`; schema currently allows `ISIN`, `CODE`, `FUZZY_NAME`, or `NONE` and requires `confidence` and `assumption`.
-6. Define stable `processing_id`, `report_id`, `processing_date`, and privacy-safe `investor_ref` creation, plus how invalid CAS and empty holdings map to schema status/errors.
+## Database integration boundaries
 
-Until those contracts are reconciled, do not claim the route validates or emits `CASResponseSchema`.
+The repository layer, `PersistenceAdapter`, and `DatabaseJobStore` implement database-backed report/job/holding/transaction/result persistence. The `JobStorage` protocol remains the batch service seam. These components do not yet provide a historical snapshot selection policy or connect the pure change detector to upload processing and standardized responses. Existing data also requires an agreed definition of snapshot completeness and consistent caller-supplied investor references before historical comparison can be enabled.
 
-## Member 3/database integration interface
-
-The existing `JobStorage` protocol in `app/services/job_store.py` is the intended seam. A persistent adapter can be supplied to `process_cas_batch(job_store=...)`, but none is implemented. The existing DB `Job` model has `report_id`, database-specific states (`QUEUED`, `RUNNING`, `COMPLETED`, `PARTIAL`, `FAILED`), attempts, and start/finish timestamps; it does not currently model the service's idempotency key, duration, or processing counts. The service maps `PENDING` to `QUEUED`, but an adapter still needs atomic claim/retry semantics, transaction boundaries, and result retention rules.
-
-The adapter must implement the current protocol methods:
+`DatabaseJobStore` implements the current protocol methods for database-backed job tracking. It can be supplied to the batch service; workflows that do not use this store remain in-process:
 
 ```python
 claim(idempotency_key) -> (job, disposition)  # claimed | completed | running
@@ -107,7 +111,7 @@ fail(job_id, processing_counts, duration_seconds, result=None) -> job
 
 `job` must provide the fields consumed by the batch service: `job_id`, `status`, `attempts`, `created_at`, `started_at`, `completed_at`, `duration_seconds`, `processing_counts`, and (for completed duplicate replay) `result`. `claim` must be atomic across all service processes. Failed jobs must be claimable for retry; completed jobs must return a reusable completed disposition. The public result maps the in-process `PENDING` state to database `QUEUED`.
 
-Other required decisions: how reports are created, how file hashes map to report IDs, how holdings/transactions/results are persisted, encryption/retention/deletion policy for sensitive CAS payloads, and whether idempotent replay returns stored full CAS data. Database models alone do not provide this integration.
+Other required decisions include the definition of a complete report, statement-date selection and tie handling, investor-reference provisioning, and encryption/retention/deletion policy for sensitive CAS payloads.
 
 The current Alembic history is a linear chain from the initial schema (`e0275c35e243`), through report description (`0195020c7491`) and report status (`c77b531c1bfc`), followed by holding financial constraints (`32631028b938`), transaction NAV constraint (`9625309a516f`), and arbitrage NAV constraint (`50fb9affa74b`). Apply it with `python -m alembic upgrade head` against the intended database. The test fixture sets `DATABASE_URL` to isolated SQLite by default; a separately supplied `OWNBOOKS_TEST_DATABASE_URL` should point only to a disposable test database.
 
