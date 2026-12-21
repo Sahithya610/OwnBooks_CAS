@@ -1,10 +1,11 @@
 import csv
 import json
-import math
-import re
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from app.extraction.cas_validator import validate_financial_data
+from app.identification.fund_identifier import identify_fund, metadata_conflicts
+from app.normalization.normalize import normalize_scheme_code, normalize_text
 
 
 class FundMatcherError(ValueError):
@@ -27,53 +28,22 @@ class ReferenceMatchIndex:
         self.funds_by_scheme_code = funds_by_scheme_code
 
 
-_PLAN_MARKERS = (
-    "direct", "regular", "growth", "idcw", "dividend",
-    "reinvestment", "payout", "bonus",
-)
-
-
 def _normalize_scheme_code(value):
-    return value.strip().upper() if isinstance(value, str) else ""
+    return normalize_scheme_code(value) or ""
 
 
 def _normalize_namespace(value):
-    return " ".join(value.casefold().split()) if isinstance(value, str) else ""
-
-
-def _plan_signature(record):
-    explicit_plan = record.get("plan")
-    source = explicit_plan if isinstance(explicit_plan, str) and explicit_plan.strip() else record.get("scheme_name")
-    if not isinstance(source, str):
-        return None
-
-    markers = tuple(
-        marker for marker in _PLAN_MARKERS
-        if re.search(rf"\b{re.escape(marker)}\b", source, re.IGNORECASE)
-    )
-    if markers:
-        return markers
-    if explicit_plan and source is explicit_plan:
-        normalized = " ".join(source.casefold().split())
-        return (normalized,) if normalized else None
-    return None
-
-
-def _metadata_conflict(cas_scheme, reference_fund):
-    cas_amc = cas_scheme.get("amc")
-    reference_amc = reference_fund.get("amc")
-    if cas_amc and reference_amc:
-        if " ".join(cas_amc.casefold().split()) != " ".join(reference_amc.casefold().split()):
-            return True
-
-    cas_plan = _plan_signature(cas_scheme)
-    reference_plan = _plan_signature(reference_fund)
-    return cas_plan is not None and reference_plan is not None and cas_plan != reference_plan
+    return (normalize_text(value) or "").casefold()
 
 
 def _require_json_safe(value, error_type, context):
     try:
-        json.dumps(value, allow_nan=False)
+        def encode_decimal(item):
+            if isinstance(item, Decimal):
+                return str(item)
+            raise TypeError(f"Unsupported value type: {type(item).__name__}")
+
+        json.dumps(value, allow_nan=False, default=encode_decimal)
     except (TypeError, ValueError, OverflowError) as exc:
         raise error_type(
             f"{context} must contain only finite JSON-compatible values"
@@ -255,10 +225,10 @@ def build_reference_index(reference_data):
             raw_nav = normalized_fund.get("nav")
             if isinstance(raw_nav, bool):
                 raise ValueError
-            nav = float(raw_nav)
-            if not math.isfinite(nav) or nav <= 0:
+            nav = Decimal(str(raw_nav))
+            if not nav.is_finite() or nav <= 0:
                 raise ValueError
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (InvalidOperation, TypeError, ValueError, OverflowError) as exc:
             raise ReferenceDataError(
                 f"Reference record {row_number} has an invalid NAV"
             ) from exc
@@ -338,6 +308,7 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
 
     fund_lookup = reference_index.funds_by_isin
     scheme_code_lookup = reference_index.funds_by_scheme_code
+    reference_funds = list(fund_lookup.values())
     empty_reference_data = not fund_lookup
     matched = []
     unmatched = []
@@ -345,6 +316,8 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
     for scheme in schemes:
         isin = str(scheme.get("isin") or "").strip().upper()
         match_method = "ISIN"
+        match_confidence = 100.0
+        match_assumption = False
         reference_fund = fund_lookup.get(isin) if isin else None
         reason = None
 
@@ -358,7 +331,16 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
             elif isin:
                 reason = "isin_not_found"
             elif not code:
-                reason = "missing_isin"
+                identification = identify_fund(scheme, reference_funds)
+                if identification["fund"] is None:
+                    reason = identification["reason"]
+                    if reason == "reference_names_missing":
+                        reason = "missing_isin"
+                else:
+                    reference_fund = identification["fund"]
+                    match_method = "FUZZY_NAME"
+                    match_confidence = identification["match"].confidence
+                    match_assumption = identification["match"].assumption
             elif not namespace:
                 reason = "scheme_code_namespace_missing"
             else:
@@ -369,7 +351,7 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
                     )
                 if not code_matches:
                     reason = "scheme_code_not_found"
-                elif _metadata_conflict(scheme, code_matches[0]):
+                elif metadata_conflicts(scheme, code_matches[0]):
                     reason = "scheme_code_metadata_conflict"
                 else:
                     reference_fund = code_matches[0]
@@ -383,10 +365,13 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
             continue
 
         try:
-            cas_nav = float(scheme["nav"])
-            if not math.isfinite(cas_nav) or cas_nav <= 0:
+            raw_cas_nav = scheme["nav"]
+            if isinstance(raw_cas_nav, bool):
                 raise ValueError
-        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            cas_nav = Decimal(str(raw_cas_nav))
+            if not cas_nav.is_finite() or cas_nav <= 0:
+                raise ValueError
+        except (InvalidOperation, ValueError, TypeError, KeyError, OverflowError) as exc:
             raise ValueError(
                 f"Invalid CAS NAV for scheme: {scheme.get('scheme_name', 'Unknown')}"
             ) from exc
@@ -395,12 +380,14 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
         matched.append({
             "match_method": match_method,
             "match_status": "MATCHED",
+            "match_confidence": match_confidence,
+            "match_assumption": match_assumption,
             "cas_scheme": scheme,
             "reference_fund": reference_fund,
             "nav_comparison": {
                 "cas_nav": cas_nav,
                 "reference_nav": reference_nav,
-                "difference": round(cas_nav - reference_nav, 4),
+                "difference": cas_nav - reference_nav,
             },
         })
 

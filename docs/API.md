@@ -8,6 +8,7 @@ This document describes the HTTP interface currently exposed by `app.main:app`. 
 | GET | `/health` | 200 | Process liveness. |
 | GET | `/ready` | 200 or 503 | Reference data and scheduler readiness. |
 | POST | `/reports/upload` | 200 or documented error status | Process one CAS PDF. |
+| POST | `/v2/reports/upload` | 200 or documented error status | Process one CAS PDF and return the validated standardized response. |
 | GET | `/openapi.json` | 200 | FastAPI generated OpenAPI description. |
 | GET | `/docs` | 200 | Swagger UI. |
 | GET | `/docs/oauth2-redirect` | 200 | FastAPI Swagger UI helper route. |
@@ -181,6 +182,81 @@ HTTP 200 means the document was processed and the response is available. It does
 The abbreviated `cas_scheme` above is illustrative. In a real response, matched records contain the complete original scheme object. The response also contains investor data and financial holdings, so consumers must treat it as sensitive.
 
 When CAS validation fails, the endpoint still returns HTTP 200 with parsed `cas_data`, `errors`, `is_valid: false`, and `null` for `matching_result`, `transaction_analysis`, and `switch_analysis`. Invalid or incomplete data is not sent to those downstream stages.
+
+## `POST /v2/reports/upload`
+
+This versioned endpoint calls the same `process_cas_pdf` workflow as `/reports/upload`, then maps its raw processing dictionary through `build_cas_response` and validates the result with `CASResponseSchema`. The original route remains unchanged for existing clients.
+
+The standardized response omits `investor_name` and PAN. `processing_id`, `report_id`, `processing_date`, and `investor_ref` are `null` until a caller supplies them; the upload processor does not currently originate these values, and this endpoint does not manufacture them or derive an investor reference from personal data.
+
+Financial values are JSON numbers. A successful processing attempt has `status: "COMPLETED"` even when CAS validation fails; inspect `validation_status` and `is_valid` to distinguish invalid CAS from processing failure. A matched fund includes its matching method and observed NAV difference. The `comparison.fields[].equal` value remains `null` because no manager-approved equality tolerance is defined.
+
+Example (illustrative test data):
+
+```json
+{
+  "schema_version": "2.0",
+  "processing_id": null,
+  "report_id": null,
+  "processing_date": null,
+  "investor_ref": null,
+  "filename": "statement.pdf",
+  "status": "COMPLETED",
+  "validation_status": "VALID",
+  "is_valid": true,
+  "schemes": [
+    {
+      "amc_name": "Example AMC",
+      "scheme_name": "Example Fund - Direct Growth",
+      "scheme_code": "EX001",
+      "isin": "INF000EXAMPLE1",
+      "cas": {
+        "opening_units": 10.0,
+        "closing_units": 12.0,
+        "closing_nav": 10.5,
+        "valuation": 126.0,
+        "as_of": "2026-12-15",
+        "transactions": []
+      },
+      "arbitrage": {
+        "matched_fund": "Example Arbitrage Fund",
+        "isin": "INF000EXAMPLE1",
+        "nav": 10.25,
+        "nav_date": "2026-12-14",
+        "source": "sample_csv"
+      },
+      "match": {
+        "method": "ISIN",
+        "confidence": 100.0,
+        "assumption": false,
+        "status": "MATCHED",
+        "reason": null
+      },
+      "comparison": {
+        "fields": [
+          {"field": "nav", "cas": 10.5, "arbitrage": 10.25, "difference": 0.25, "equal": null}
+        ]
+      },
+      "changes": [],
+      "opportunity_analysis": {"enabled": false, "reason": null},
+      "transaction_analysis": null,
+      "status": "MATCHED",
+      "errors": [],
+      "warnings": []
+    }
+  ],
+  "transaction_analysis": {
+    "scheme_summaries": [],
+    "total_invested_amount": 0.0,
+    "total_current_value": 126.0
+  },
+  "switch_analysis": {"candidates": [], "total_potential_value": 0.0},
+  "errors": [],
+  "warnings": []
+}
+```
+
+This schema is JSON-compatible with the existing `PersistenceAdapter.persist_processing(..., processing_result=...)` argument through `response.model_dump(mode="json")`. The v2 route does not write to the database.
 
 ```json
 {

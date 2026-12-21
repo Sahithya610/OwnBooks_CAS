@@ -1,6 +1,6 @@
 import copy
-import json
 from collections import Counter
+from decimal import Decimal
 
 import pytest
 
@@ -38,10 +38,11 @@ def test_supplied_reference_data_matches_without_mutating_inputs():
     assert result["matched"][0]["match_method"] == "ISIN"
     assert result["matched"][0]["match_status"] == "MATCHED"
     assert result["matched"][0]["reference_fund"] == {
-        "isin": "TEST001", "nav": 12.25, "scheme_name": "Reference"
+        "isin": "TEST001", "nav": Decimal("12.25"), "scheme_name": "Reference"
     }
     assert result["matched"][0]["nav_comparison"] == {
-        "cas_nav": 12.5, "reference_nav": 12.25, "difference": 0.25
+        "cas_nav": Decimal("12.5"), "reference_nav": Decimal("12.25"),
+        "difference": Decimal("0.25")
     }
     assert cas_data == original_cas
     assert reference_data == original_reference
@@ -57,7 +58,8 @@ def test_csv_fallback_uses_existing_sample_reference_data():
     assert result["matched"][0]["match_status"] == "MATCHED"
     assert result["matched"][0]["reference_fund"]["amc"] == "Demo AMC One"
     assert result["matched"][0]["nav_comparison"] == {
-        "cas_nav": 11.5, "reference_nav": 11.23, "difference": 0.27
+        "cas_nav": Decimal("11.5"), "reference_nav": Decimal("11.23"),
+        "difference": Decimal("0.27")
     }
 
 
@@ -75,7 +77,7 @@ def test_load_reference_data_reads_csv_records(tmp_path):
         "amc": "Example AMC", "isin": "test001", "nav": "12.25",
         "scheme_name": "Example Fund",
     }]
-    assert build_reference_index(rows)["TEST001"]["nav"] == 12.25
+    assert build_reference_index(rows)["TEST001"]["nav"] == Decimal("12.25")
 
 
 def test_duplicate_reference_isins_are_rejected_after_normalization():
@@ -118,7 +120,9 @@ def test_same_isin_in_multiple_folios_keeps_each_cas_holding():
     assert result["matched_count"] == 2
     assert result["matched_count"] + result["unmatched_count"] == result["total_schemes"]
     assert [row["cas_scheme"]["folio"] for row in result["matched"]] == ["FOL1", "FOL2"]
-    assert [row["nav_comparison"]["difference"] for row in result["matched"]] == [0.5, 0.6]
+    assert [row["nav_comparison"]["difference"] for row in result["matched"]] == [
+        Decimal("0.5"), Decimal("0.6")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -212,13 +216,9 @@ def test_mixed_holdings_match_exactly_with_1500_reference_records_and_json_safet
     }
     assert duplicate_isin_folios == {"MATCH-0", "MATCH-DUP-FOLIO"}
 
-    serialized = json.dumps(result, allow_nan=False, sort_keys=True)
-    repeated_serialized = json.dumps(
-        match_funds(cas_data, reference_data=reference_data),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    assert serialized == repeated_serialized
+    repeated_result = match_funds(cas_data, reference_data=reference_data)
+    assert result == repeated_result
+    assert isinstance(result["matched"][0]["nav_comparison"]["difference"], Decimal)
 
 
 def test_non_finite_extra_values_are_rejected_before_json_output():
@@ -390,4 +390,66 @@ def test_scheme_code_from_a_different_namespace_does_not_match():
 
     assert result["matched"] == []
     assert result["unmatched"][0]["match_reason"] == "scheme_code_not_found"
+
+
+def test_fuzzy_name_fallback_only_runs_when_identifiers_are_absent():
+    scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": None,
+        "scheme_name": "Example Fund Direct Growth",
+        "amc": "Example AMC",
+        "plan": "Direct Growth",
+    }
+    reference = [{
+        "isin": "REF-FUZZY",
+        "scheme_name": "Example Fund - Direct Growth",
+        "amc": "Example AMC",
+        "plan": "Direct Growth",
+        "nav": 12.0,
+    }]
+
+    result = match_funds({"schemes": [scheme]}, reference_data=reference)
+
+    assert result["matched_count"] == 1
+    matched = result["matched"][0]
+    assert matched["match_method"] == "FUZZY_NAME"
+    assert matched["match_confidence"] >= 90
+    assert matched["match_assumption"] is True
+
+
+def test_fuzzy_name_fallback_does_not_select_ambiguous_candidates():
+    scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": None,
+        "scheme_name": "Example Balanced Growth Fund",
+    }
+    reference = [
+        {"isin": "REF-1", "scheme_name": "Example Balanced Growth Fund", "nav": 10},
+        {"isin": "REF-2", "scheme_name": "Example Balanced Growth Fund", "nav": 11},
+    ]
+
+    result = match_funds({"schemes": [scheme]}, reference_data=reference)
+
+    assert result["matched"] == []
+    assert result["unmatched"][0]["match_reason"] == "ambiguous_scheme_name"
+
+
+def test_fuzzy_name_metadata_conflict_is_not_selected():
+    scheme = {
+        **_cas_scheme(isin=None),
+        "scheme_code": None,
+        "scheme_name": "Example Fund Direct Growth",
+        "amc": "CAS AMC",
+    }
+    reference = [{
+        "isin": "REF-1",
+        "scheme_name": "Example Fund Direct Growth",
+        "amc": "Other AMC",
+        "nav": 10,
+    }]
+
+    result = match_funds({"schemes": [scheme]}, reference_data=reference)
+
+    assert result["matched"] == []
+    assert result["unmatched"][0]["match_reason"] == "scheme_name_metadata_conflict"
 

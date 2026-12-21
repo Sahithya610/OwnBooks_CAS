@@ -1,4 +1,4 @@
-"""Generate deterministic, fictional CAS fixtures and source-derived expectations."""
+﻿"""Generate deterministic, fictional CAS fixtures and source-derived expectations."""
 
 import copy
 import json
@@ -270,6 +270,122 @@ def _make_scanned_pdf(path, case):
     Path(str(path) + ".png").unlink()
 
 
+SAMPLE_OUTPUT_DIR = Path(__file__).resolve().parents[1] / "data" / "sample"
+
+
+def _sample_schemes():
+    """Return the original compact set used by the sample validation PDFs."""
+    return [
+        {
+            "amc": "Sunrise Mutual Fund",
+            "scheme_name": "Sunrise Bluechip Fund - Direct Growth",
+            "scheme_code": "SRB001", "isin": "INF000A01001", "folio": "12345678",
+            "closing_units": 150.0, "nav": 125.5, "valuation": 18825.0,
+            "transactions": [
+                ["01-04-2026", "Purchase", "10000", "100", "100"],
+                ["10-04-2026", "Purchase", "5000", "50", "100"],
+                ["15-05-2026", "Redemption", "-2000", "-20", "100"],
+                ["01-06-2026", "Purchase", "2000", "20", "100"],
+            ],
+        },
+        {
+            "amc": "Sunrise Mutual Fund",
+            "scheme_name": "Sunrise Midcap Fund - Direct Growth",
+            "scheme_code": "SRM002", "isin": "INF000A01002", "folio": "12345679",
+            "closing_units": 250.0, "nav": 85.0, "valuation": 21250.0,
+            "transactions": [
+                ["02-04-2026", "Purchase", "8000", "100", "80"],
+                ["12-04-2026", "Purchase", "4000", "50", "80"],
+                ["15-05-2026", "Purchase", "4000", "50", "80"],
+                ["01-06-2026", "Purchase", "4000", "50", "80"],
+            ],
+        },
+        {
+            "amc": "Horizon Mutual Fund",
+            "scheme_name": "Horizon Balanced Advantage Fund - Direct Growth",
+            "scheme_code": "HBA003", "isin": "INF000A01003", "folio": "87654321",
+            "closing_units": 100.0, "nav": 200.0, "valuation": 20000.0,
+            "transactions": [
+                ["01-04-2026", "Purchase", "5000", "25", "200"],
+                ["10-04-2026", "Purchase", "5000", "25", "200"],
+                ["15-05-2026", "Purchase", "5000", "25", "200"],
+                ["01-06-2026", "Purchase", "5000", "25", "200"],
+            ],
+        },
+    ]
+
+
+def create_pdf(filename, variant="normal"):
+    """Generate one of the original ``data/sample`` validation PDFs."""
+    schemes = copy.deepcopy(_sample_schemes())
+    if variant == "missing_isin":
+        schemes[1]["isin"] = ""
+    elif variant == "duplicate_transaction":
+        schemes[0]["transactions"].append(copy.deepcopy(schemes[0]["transactions"][0]))
+    elif variant != "normal":
+        raise ValueError(f"Unknown sample PDF variant: {variant}")
+
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("CONSOLIDATED ACCOUNT STATEMENT", styles["Title"]),
+        Spacer(1, 20),
+        Paragraph("Investor Details", styles["Heading1"]),
+        Paragraph("Investor Name: Demo Investor", styles["Normal"]),
+        Paragraph("PAN: ABCDE1234F", styles["Normal"]),
+        Paragraph("Email: demo@example.com", styles["Normal"]),
+        Paragraph("Statement Period: 01-Apr-2026 to 30-Jun-2026", styles["Normal"]),
+        Spacer(1, 20),
+    ]
+    for scheme in schemes:
+        story.extend([
+            Paragraph(scheme["amc"], styles["Heading1"]),
+            Paragraph(scheme["scheme_name"], styles["Heading2"]),
+        ])
+        field_rows = [
+            ["Field", "Details"],
+            ["Scheme Code", scheme["scheme_code"]],
+            ["ISIN", scheme["isin"]],
+            ["Folio", scheme["folio"]],
+            ["Closing Units", str(scheme["closing_units"])],
+            ["NAV", str(scheme["nav"])],
+            ["Valuation", str(scheme["valuation"])],
+        ]
+        field_table = Table(field_rows, colWidths=[150, 250])
+        field_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+            ("PADDING", (0, 0), (-1, -1), 8),
+        ]))
+        transaction_rows = [["Date", "Type", "Amount", "Units", "NAV"]]
+        transaction_rows.extend(scheme["transactions"])
+        transaction_table = Table(transaction_rows, colWidths=[90, 80, 90, 70, 70])
+        transaction_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.lightgrey),
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+            ("PADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.extend([
+            field_table, Spacer(1, 10),
+            Paragraph("Transaction History", styles["Heading3"]),
+            transaction_table, Spacer(1, 20),
+        ])
+
+    SimpleDocTemplate(str(filename), pagesize=A4).build(story)
+
+
+def generate_sample_fixtures(output_dir=SAMPLE_OUTPUT_DIR):
+    """Generate the three original validation fixtures without replacing the extended suite."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return [
+        create_pdf(output_dir / "cas_demo.pdf"),
+        create_pdf(output_dir / "cas_missing_isin.pdf", "missing_isin"),
+        create_pdf(output_dir / "cas_duplicate_transaction.pdf", "duplicate_transaction"),
+    ]
+
+
 if __name__ == "__main__":
     for pdf, expected in generate_dataset():
         print(f"Generated {pdf.name} and {expected.name}")
+    for pdf in generate_sample_fixtures():
+        print(f"Generated {pdf.name}")

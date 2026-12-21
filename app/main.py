@@ -8,6 +8,8 @@ import logging
 import time
 
 from app.logging_config import configure_logging
+from app.output.builder import build_cas_response
+from app.output.schemas import CASResponseSchema
 from app.extraction.pdf_reader import (
     PDFPasswordIncorrectError,
     PDFPasswordRequiredError,
@@ -300,3 +302,13 @@ async def upload_cas(file: UploadFile = File(...), password: str | None = Form(d
                 "Uploaded file cleanup failed",
                 extra={"event": "uploaded_file_cleanup_failed"},
             )
+
+
+@app.post("/v2/reports/upload", response_model=CASResponseSchema)
+async def upload_cas_standardized(
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+):
+    """Return the standardized v2 envelope while retaining the v1 route."""
+    processing_result = await upload_cas(file=file, password=password)
+    return build_cas_response(processing_result)
