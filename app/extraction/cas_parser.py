@@ -1,5 +1,10 @@
-import re
+﻿import re
 from datetime import datetime
+import math
+
+
+class CASParseError(ValueError):
+    """Raised when a CAS document is blank, malformed, or unsupported."""
 
 
 NUMBER_PATTERN = re.compile(r"-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
@@ -36,10 +41,40 @@ def _extract_transactions(lines):
         (order for line in lines if (order := _transaction_header_order(line))),
         ["date", "type", "amount", "units", "nav"],
     )
-    return [
-        parsed for line in lines
-        if (parsed := _parse_transaction_line(line, column_order)) is not None
-    ]
+    transactions = []
+    in_transaction_history = False
+    for line in lines:
+        if line.casefold() == "transaction history":
+            in_transaction_history = True
+            continue
+        if _transaction_header_order(line):
+            in_transaction_history = True
+            continue
+
+        try:
+            parsed = _parse_transaction_line(line, column_order)
+        except ValueError as exc:
+            raise CASParseError(str(exc)) from exc
+        if parsed is not None:
+            transactions.append(parsed)
+        elif (
+            (in_transaction_history and "transaction" in line.casefold())
+            or _looks_like_unparsed_transaction(line)
+        ):
+            raise CASParseError(f"Malformed transaction line: {line!r}")
+    return transactions
+
+
+def _looks_like_unparsed_transaction(line):
+    if re.search(
+        r"\b(?:purchase|redemption|sip|switch|transfer|dividend|bonus)\b",
+        line,
+        re.IGNORECASE,
+    ):
+        return True
+    if re.search(r"\b(?:opening|closing)\s+units\b|\bnav\s+date\b|\bstatement\s+period\b", line, re.IGNORECASE):
+        return False
+    return bool(DATE_PATTERN.search(line) and len(line.split()) >= 5)
 
 
 def _parse_transaction_line(line, column_order):
@@ -112,7 +147,7 @@ def _normalize_transaction_date(value):
             return datetime.strptime(value, date_format).strftime("%d-%m-%Y")
         except ValueError:
             pass
-    raise ValueError(f"Unsupported transaction date format: {value!r}")
+    raise CASParseError(f"Unsupported transaction date format: {value!r}")
 
 
 def _set_metadata_from_line(scheme, line):
@@ -166,12 +201,78 @@ def _set_metadata_from_line(scheme, line):
             raw_value = match.group(1).strip()
             if key == "nav" and raw_value.casefold().startswith("date"):
                 continue
-            if raw_value:
+            if not raw_value:
+                scheme[key] = ""
+            else:
                 try:
-                    scheme[key] = float(raw_value.replace(",", ""))
-                except ValueError:
-                    # Retain malformed source text for validation; never coerce it.
+                    value = float(raw_value.replace(",", ""))
+                except (TypeError, ValueError, OverflowError):
+                    # Preserve malformed source text for financial validation.
                     scheme[key] = raw_value
+                else:
+                    scheme[key] = value if math.isfinite(value) else raw_value
+
+
+def _validate_tabular_numeric_fields(scheme):
+    labels = {
+        "closing_units": "Closing Units",
+        "nav": "NAV",
+        "valuation": "Valuation",
+    }
+    for field, label in labels.items():
+        value = scheme[field]
+        if value is None:
+            raise CASParseError(
+                f"Missing required numeric field '{label}' in scheme "
+                f"'{scheme['scheme_name']}'"
+            )
+        if value == "":
+            raise CASParseError(
+                f"Missing numeric value for '{label}' in scheme "
+                f"'{scheme['scheme_name']}'"
+            )
+        if isinstance(value, bool):
+            raise CASParseError(
+                f"Invalid numeric value for '{label}' in scheme "
+                f"'{scheme['scheme_name']}': {value!r}"
+            )
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CASParseError(
+                f"Invalid numeric value for '{label}' in scheme "
+                f"'{scheme['scheme_name']}': {value!r}"
+            ) from exc
+        if not math.isfinite(number):
+            raise CASParseError(
+                f"Invalid non-finite value for '{label}' in scheme "
+                f"'{scheme['scheme_name']}': {value!r}"
+            )
+
+
+def _validate_scheme_headings(lines, start):
+    if start < 2:
+        raise CASParseError(
+            "Malformed scheme section: 'Field Details' must be preceded "
+            "by an AMC name and scheme name"
+        )
+    headings = (lines[start - 2].casefold(), lines[start - 1].casefold())
+    report_headings = {
+        "consolidated account statement", "investor details", "field details",
+        "transaction history",
+    }
+    non_scheme_prefixes = (
+        "investor name:", "pan:", "email:", "statement period:",
+        "scheme code", "isin", "folio", "closing units", "nav", "valuation",
+    )
+    if any(
+        heading in report_headings or heading.startswith(non_scheme_prefixes)
+        for heading in headings
+    ):
+        raise CASParseError(
+            "Malformed scheme section: expected an AMC name and scheme name "
+            "before 'Field Details'"
+        )
 
 
 def _parse_tabular_layout(lines):
@@ -180,7 +281,9 @@ def _parse_tabular_layout(lines):
     schemes = []
 
     for index, start in enumerate(field_indices):
-        end = field_indices[index + 1] if index + 1 < len(field_indices) else len(lines)
+        _validate_scheme_headings(lines, start)
+        next_start = field_indices[index + 1] if index + 1 < len(field_indices) else len(lines)
+        end = next_start - 2 if index + 1 < len(field_indices) else next_start
         section = lines[start:end]
         scheme = _new_scheme()
         # In the established table layout these two headings immediately precede
@@ -191,6 +294,7 @@ def _parse_tabular_layout(lines):
         for line in section:
             _set_metadata_from_line(scheme, line)
 
+        _validate_tabular_numeric_fields(scheme)
         scheme["transactions"] = _extract_transactions(section)
         schemes.append(scheme)
     return schemes
@@ -236,7 +340,7 @@ def _parse_compact_layout(lines):
         if re.search(r"\bFolio\b", line, re.IGNORECASE)
     ]
     if not folio_indices:
-        raise ValueError("Compact CAS layout has no folio markers")
+        raise CASParseError("Compact CAS layout has no folio markers")
     starts = []
     for index, folio_index in enumerate(folio_indices):
         if index == 0:
@@ -269,7 +373,7 @@ def _parse_compact_layout(lines):
         if heading_indices:
             starts.append(heading_indices[-1])
             continue
-        raise ValueError(
+        raise CASParseError(
             f"Ambiguous compact CAS layout before folio marker at line {folio_index + 1}"
         )
 
@@ -296,10 +400,10 @@ def _parse_compact_layout(lines):
 
 def _validate_parsed_holdings(schemes):
     if not schemes:
-        raise ValueError("Recognized CAS layout contains no scheme holdings")
+        raise CASParseError("Recognized CAS layout contains no scheme holdings")
     for index, scheme in enumerate(schemes, start=1):
         if not scheme["scheme_name"] or not scheme["folio"]:
-            raise ValueError(
+            raise CASParseError(
                 f"Incomplete scheme holding at position {index}: "
                 f"scheme_name={scheme['scheme_name']!r}, folio={scheme['folio']!r}"
             )
@@ -340,9 +444,17 @@ def _is_empty_cas_statement(lines, cas_data):
 
 
 def parse_cas_text(text):
+    """Parse supported CAS layouts and preserve invalid compact values for validation.
+
+    Raises ``CASParseError`` for blank text, malformed structure or transaction
+    rows, invalid required numeric values in the legacy tabular layout, and
+    unsupported documents. It subclasses ``ValueError`` for API compatibility.
+    """
+    if not isinstance(text, str):
+        raise CASParseError("Blank document: CAS input must be text")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        raise ValueError("Blank document: no extractable PDF text")
+        raise CASParseError("Blank document: empty or no extractable PDF text")
 
     cas_data = {
         "investor_name": None,
@@ -368,6 +480,6 @@ def parse_cas_text(text):
     elif _is_empty_cas_statement(lines, cas_data):
         return cas_data
     elif any(line for line in lines):
-        raise ValueError("Unsupported or unrecognized CAS layout: no structural markers found")
+        raise CASParseError("Unsupported or unrecognized CAS layout: no structural markers found")
 
     return cas_data

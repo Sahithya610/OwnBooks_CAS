@@ -1,0 +1,38 @@
+﻿# Source control and local tooling
+.git/
+.gitignore
+.venv/
+venv/
+**/.venv/
+**/venv/
+.vscode/
+.idea/
+
+# Environment files and secrets
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Python caches and test-only files
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+tests/
+.coverage
+htmlcov/
+
+# Local databases, logs, and temporary uploads
+*.db
+*.sqlite
+*.sqlite3
+*.log
+tmp/
+temp/
+uploads/
+
+# PDF files are fixtures or user data; runtime uses the reference CSV only
+*.pdf
+**/*.pdf
+data/synthetic_cas/

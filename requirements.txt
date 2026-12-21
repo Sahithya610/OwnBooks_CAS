@@ -3,6 +3,7 @@ uvicorn[standard]
 pydantic
 pydantic-settings
 sqlalchemy
+psycopg2-binary
 pandas
 pdfplumber
 pikepdf
@@ -12,4 +13,6 @@ pytest
 httpx
 reportlab
 python-multipart
+alembic
 Pillow
+psycopg[binary]
