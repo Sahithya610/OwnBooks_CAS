@@ -5,7 +5,9 @@ import os
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -158,6 +160,8 @@ class DailyCASScheduler:
             )
 
         started = time.perf_counter()
+        execution_id = str(uuid.uuid4())
+        execution_date = datetime.now().astimezone().isoformat(timespec="seconds")
         logger.info(
             "CAS batch job started",
             extra={"event": "cas_batch_started", "trigger": trigger},
@@ -166,13 +170,24 @@ class DailyCASScheduler:
             reports = self.reports_provider()
             reference_data = self.reference_data_provider()
             result = self.batch_processor(reports, reference_data=reference_data)
-            summary = result.get("summary", {})
+            batch_summary = result.get("summary", {})
+            duration = round(time.perf_counter() - started, 6)
+            summary = {
+                "job_id": execution_id,
+                "execution_date": execution_date,
+                "total_reports": batch_summary.get("total_reports", len(reports)),
+                "successful_reports": batch_summary.get("successful_reports", 0),
+                "failed_reports": batch_summary.get("failed_reports", 0),
+                "processing_duration_seconds": duration,
+                "individual_results": result.get("results", []),
+            }
+            result["summary"] = {**batch_summary, **summary}
             logger.info(
                 "CAS batch job completed",
                 extra={
                     "event": "cas_batch_completed",
                     "trigger": trigger,
-                    "duration_seconds": round(time.perf_counter() - started, 6),
+                    "duration_seconds": duration,
                     "total_reports": summary.get("total_reports", 0),
                     "successful_reports": summary.get("successful_reports", 0),
                     "failed_reports": summary.get("failed_reports", 0),
