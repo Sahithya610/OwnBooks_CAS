@@ -54,6 +54,140 @@ class PersistenceAdapter:
         with transaction:
             yield
 
+    def persist_claimed_processing(
+        self,
+        job_id: UUID | str,
+        claim_generation: int,
+        cas_data: dict[str, Any],
+        processing_result: dict[str, Any],
+        *,
+        items_total: int,
+        items_processed: int,
+        items_failed: int,
+        schema_version: str = "1.0",
+    ) -> PersistedSnapshot:
+        """Persist a claimed job's output and completion in one transaction.
+
+        This path only updates an existing report/job. It deliberately leaves
+        ``persist_processing`` unchanged for standalone callers.
+        """
+        if not isinstance(cas_data, dict) or not isinstance(cas_data.get("schemes"), list):
+            raise ValueError("cas_data must contain a schemes list")
+        if not isinstance(processing_result, dict):
+            raise ValueError("processing_result must be a dictionary")
+        normalized_result = _strict_json_object(processing_result)
+        snapshot_date = _statement_end_date(cas_data.get("statement_period"))
+        persisted_holdings: list[Holding] = []
+        persisted_transactions: list[Transaction] = []
+
+        with self._atomic():
+            job = self.jobs.get_by_id(job_id)
+            if (
+                job is None
+                or job.status != "RUNNING"
+                or job.claim_generation != claim_generation
+            ):
+                raise RuntimeError("Job claim is no longer owned by this worker")
+            report = self.reports.get_by_id(job.report_id)
+            if report is None:
+                raise RuntimeError("Claimed job has no associated report")
+
+            for scheme in cas_data["schemes"]:
+                if not isinstance(scheme, dict):
+                    raise ValueError("Each CAS scheme must be a dictionary")
+                scheme_name = scheme.get("scheme_name")
+                amc = scheme.get("amc")
+                if not scheme_name or not amc:
+                    raise ValueError("Each persisted scheme requires scheme_name and amc")
+                holding = self.holdings.create(
+                    report.id,
+                    amc=str(amc),
+                    scheme_name=str(scheme_name),
+                    isin=_optional_text(scheme.get("isin")),
+                    scheme_code=_optional_text(scheme.get("scheme_code")),
+                    folio_hash=_hash_folio(scheme.get("folio")),
+                    opening_units=_decimal(scheme.get("opening_units")),
+                    closing_units=_decimal(scheme.get("closing_units")),
+                    closing_nav=_decimal(scheme.get("nav")),
+                    valuation=_decimal(scheme.get("valuation")),
+                    as_of_date=snapshot_date,
+                )
+                persisted_holdings.append(holding)
+                scheme_transactions = scheme.get("transactions", [])
+                if not isinstance(scheme_transactions, list):
+                    raise ValueError("Scheme transactions must be a list")
+                transaction_rows = [_transaction_record(item) for item in scheme_transactions]
+                persisted_transactions.extend(
+                    self.transactions.create_many(holding.id, transaction_rows)
+                )
+
+            result = self.results.create(
+                job.id,
+                result_json=normalized_result,
+                schema_version=schema_version,
+            )
+            finish = self.jobs.finish(
+                job.id,
+                claim_generation,
+                status="COMPLETED",
+                items_total=items_total,
+                items_processed=items_processed,
+                items_failed=items_failed,
+            )
+            if not finish.finished or finish.job is None:
+                raise RuntimeError(f"Job ownership was lost before completion: {finish.reason}")
+            return PersistedSnapshot(
+                report=report,
+                job=finish.job,
+                holdings=persisted_holdings,
+                transactions=persisted_transactions,
+                result=result,
+            )
+
+    def persist_claimed_failure(
+        self,
+        job_id: UUID | str,
+        claim_generation: int,
+        *,
+        items_total: int,
+        items_processed: int,
+        items_failed: int,
+        error_code: str,
+        error_message: str,
+        processing_result: dict[str, Any] | None = None,
+        schema_version: str = "1.0",
+    ) -> Job:
+        """Atomically persist an existing claim's failure and optional result."""
+        if processing_result is not None and not isinstance(processing_result, dict):
+            raise ValueError("processing_result must be a dictionary or null")
+        with self._atomic():
+            job = self.jobs.get_by_id(job_id)
+            if (
+                job is None
+                or job.status != "RUNNING"
+                or job.claim_generation != claim_generation
+            ):
+                raise RuntimeError("Job claim is no longer owned by this worker")
+            if processing_result is not None:
+                self.results.create(
+                    job.id,
+                    result_json=_strict_json_object(processing_result),
+                    schema_version=schema_version,
+                )
+            finish = self.jobs.finish(
+                job.id,
+                claim_generation,
+                status="FAILED",
+                items_total=items_total,
+                items_processed=items_processed,
+                items_failed=items_failed,
+                error_code=error_code,
+                error_message=error_message,
+            )
+            if not finish.finished or finish.job is None:
+                raise RuntimeError(f"Job ownership was lost before failure was recorded: {finish.reason}")
+            return finish.job
+
     def persist_processing(
         self,
         *,
