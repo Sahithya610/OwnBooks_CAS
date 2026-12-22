@@ -7,7 +7,7 @@ open while a worker processes a PDF.
 """
 
 from contextlib import contextmanager
-import re
+import logging
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterator
 from uuid import UUID
@@ -18,7 +18,9 @@ from app.db.models import Job
 from app.db.persistence import PersistenceAdapter
 from app.db.repositories import JobRepository, ReportRepository
 from app.db.session import SessionLocal
-from app.privacy import redact_sensitive_cas_payload
+from app.privacy import redact_filename, redact_sensitive_cas_payload, validate_investor_ref
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseJobStore:
@@ -169,7 +171,7 @@ class DatabaseJobStore:
                 items_failed=counts["items_failed"],
             )
             payload = self._job_payload(persisted.job, manager_status="COMPLETED")
-        except Exception:
+        except Exception as persistence_exc:
             # persist_claimed_processing rolled back its _atomic() block on
             # failure, so the job is back to RUNNING and no result row
             # exists. Record a durable failure using a fresh session so the
@@ -179,40 +181,35 @@ class DatabaseJobStore:
                 extra={"event": "cas_job_persistence_failed", "job_id": normalized_id},
             )
             try:
-                fail_session = self.session_factory()
-                try:
-                    PersistenceAdapter(fail_session).persist_claimed_failure(
+                with self.session_factory() as fail_session:
+                    failed_job = PersistenceAdapter(fail_session).persist_claimed_failure(
                         job_id=UUID(normalized_id),
                         claim_generation=generation,
                         error_code="PERSISTENCE_FAILED",
                         error_message="CAS result persistence failed after processing",
                         items_total=counts["items_total"],
-                        items_processed=counts["items_processed"],
+                        items_processed=0,
                         items_failed=counts["items_total"],
                     )
-                except Exception:
-                    fail_session.rollback()
-                    raise
-                finally:
-                    fail_session.close()
-            except Exception as fail_exc:
+                    # Read relationships before detaching the committed job.
+                    persistence_exc.job_payload = self._job_payload(
+                        failed_job, manager_status="FAILED"
+                    )
+            except Exception:
                 logger.error(
-                    "CAS failure record also failed; job may remain RUNNING",
+                    "Could not confirm failed job state",
                     extra={
                         "event": "cas_job_persistence_failure_unrecoverable",
                         "job_id": normalized_id,
                     },
                 )
-                raise RuntimeError(
-                    "CAS persistence failed and the failure could not be recorded"
-                ) from fail_exc
-            self._claim_generations.pop(normalized_id, None)
+            finally:
+                self._claim_generations.pop(normalized_id, None)
             raise
         finally:
             session.close()
 
         self._claim_generations.pop(normalized_id, None)
-        return payload
         return payload
 
     def fail(
@@ -359,12 +356,11 @@ class DatabaseJobStore:
             raise ValueError(
                 "Unsupported report fields: " + ", ".join(sorted(unexpected))
             )
-        investor_ref = values["investor_ref"]
-        if not isinstance(investor_ref, str) or not investor_ref.strip():
-            raise ValueError("investor_ref must be a nonempty opaque string")
-        if re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", investor_ref.strip().upper()):
-            raise ValueError("Raw PAN values cannot be stored as investor_ref")
-        return dict(values)
+        return {
+            **values,
+            "investor_ref": validate_investor_ref(values["investor_ref"]),
+            "filename": redact_filename(values["filename"]),
+        }
 
     @staticmethod
     def _claim_disposition(reason: str) -> str:

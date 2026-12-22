@@ -339,7 +339,7 @@ def test_persistent_scheduled_run_seeds_compared_history(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("identity", [None, "", "   ", "ABCDE1234F", 42])
+@pytest.mark.parametrize("identity", [None, "", "   ", "ABCDE1234F", "acct-abcde1234f", "bad\x00id", "x" * 101, 42])
 def test_invalid_scheduled_identity_fails_closed_before_job_creation(
     scheduler_session_factory, monkeypatch, identity
 ):

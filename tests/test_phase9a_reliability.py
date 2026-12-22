@@ -53,6 +53,13 @@ def _provider():
     return Provider()
 
 
+class _RecoveryOnlyJobStore:
+    """Small contract-compatible scheduler dependency for identity tests."""
+
+    def recover_stale_jobs(self, stale_after):
+        return 0
+
+
 def _ok_result(filename="job.pdf"):
     return {
         "filename": filename,
@@ -261,7 +268,6 @@ def test_historical_comparison_failure_marks_job_failed_not_running(
     from app.changes.service import HistoricalComparisonService
 
     monkeypatch.setattr(batch_processor, "process_cas_pdf", lambda *a, **k: _ok_result())
-    original_compare = HistoricalComparisonService.compare_report
     call_count = []
 
     def failing_compare(self, report_id, investor_ref):
@@ -278,7 +284,11 @@ def test_historical_comparison_failure_marks_job_failed_not_running(
         report_values_provider=_report_values,
     )
 
-    assert call_count
+    assert call_count == [True]
+    assert response["summary"]["successful_reports"] == 0
+    assert response["summary"]["failed_reports"] == 1
+    assert response["results"][0]["job"]["status"] == "FAILED"
+    assert "controlled comparison failure" not in str(response)
     row = response["results"][0]
     assert row["status"] == "failed"
     assert row["error"]["code"] == "processing_error"
@@ -299,6 +309,7 @@ def test_comparison_failure_job_is_retryable(
 
     calls = []
     fail_once = [True]
+    original_compare = HistoricalComparisonService.compare_report
 
     def process(*args, **kwargs):
         calls.append(True)
@@ -308,8 +319,7 @@ def test_comparison_failure_job_is_retryable(
         if fail_once:
             fail_once.pop()
             raise RuntimeError("transient comparison failure")
-        from app.changes.service import HistoricalComparisonService as HCS
-        return HCS.compare_report(self, report_id, investor_ref)
+        return original_compare(self, report_id, investor_ref)
 
     monkeypatch.setattr(batch_processor, "process_cas_pdf", process)
     monkeypatch.setattr(HistoricalComparisonService, "compare_report", compare_failing_then_ok)
@@ -349,7 +359,7 @@ def test_scheduler_resolver_failure_logs_event_name_not_exception_message(caplog
         reference_data_provider=lambda: [],
         database_reference_provider=_provider(),
         config=SchedulerConfig(),
-        job_store_factory=lambda: object(),
+        job_store_factory=_RecoveryOnlyJobStore,
         scheduled_identity_resolver=resolver,
     )
 
@@ -371,7 +381,7 @@ def test_scheduler_invalid_identity_logs_nothing_before_failing_closed(caplog):
         reference_data_provider=lambda: [],
         database_reference_provider=_provider(),
         config=SchedulerConfig(),
-        job_store_factory=lambda: object(),
+        job_store_factory=_RecoveryOnlyJobStore,
         scheduled_identity_resolver=lambda report: "ABCDE1234F",
     )
 

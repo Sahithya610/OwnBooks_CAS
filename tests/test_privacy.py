@@ -129,6 +129,9 @@ def test_redaction_nulls_sensitive_keys_but_preserves_shape_and_hashed_folio():
 
 def test_redaction_scrubs_sensitive_values_and_pan_text_from_messages():
     payload = {
+        "pdf_password": "private-pass",
+        "filename": "abcde1234f.pdf",
+        "DETAIL": "retry private-pass",
         "errors": [
             f"Example Fund (folio {RAW_FOLIO}): missing required field 'nav'",
             f"Investor {RAW_INVESTOR} PAN {RAW_PAN} needs review",
@@ -139,6 +142,9 @@ def test_redaction_scrubs_sensitive_values_and_pan_text_from_messages():
 
     redacted = redact_sensitive_cas_payload(payload)
 
+    assert redacted["pdf_password"] is None
+    assert redacted["filename"] == "statement.pdf"
+    assert redacted["DETAIL"] == "retry [REDACTED]"
     # Regression coverage: exact redacted message text, including a preserved
     # PAN label used as the investor-name boundary and scrubbing of an
     # unlabeled, nested occurrence of the captured investor name.

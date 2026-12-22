@@ -310,7 +310,7 @@ def test_persistent_identity_resolver_may_be_async():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("identity", [None, "   ", "ABCDE1234F", 42, b"opaque"])
+@pytest.mark.parametrize("identity", [None, "   ", "ABCDE1234F", "acct-abcde1234f", "bad\x00id", "x" * 101, 42, b"opaque"])
 def test_invalid_identity_fails_closed_before_job_store_creation(identity):
     factory_calls = []
 

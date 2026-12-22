@@ -16,7 +16,6 @@ without a second redaction pass.
 
 import inspect
 import logging
-import re
 import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
@@ -25,7 +24,7 @@ from app.arbitrage.reference_errors import ReferenceNAVConflictError
 from app.config import settings as _default_app_settings
 from app.output.builder import build_cas_response  # re-exported for callers
 from app.output.schemas import CASResponseSchema
-from app.privacy import redact_result_for_response
+from app.privacy import redact_result_for_response, validate_investor_ref
 from app.services.batch_processor import (
     classify_report_exception,
     http_failure_for_code,
@@ -44,8 +43,6 @@ _UNSET = object()
 TrustedInvestorRefResolver = Callable[[Any], "str | None | Awaitable[str | None]"]
 JobStoreFactory = Callable[[], Any]
 ReferenceProviderFactory = Callable[[], Any]
-
-_PAN_REFERENCE_PATTERN = re.compile(r"[A-Z]{5}\d{4}[A-Z]")
 
 _GENERIC_FAILURE_DETAIL = "The request could not be processed"
 
@@ -322,13 +319,10 @@ class CASApplicationService:
         except Exception as exc:
             raise TrustedIdentityUnavailableError from exc
 
-        if (
-            not isinstance(investor_ref, str)
-            or not investor_ref.strip()
-            or _PAN_REFERENCE_PATTERN.fullmatch(investor_ref.strip().upper())
-        ):
-            raise TrustedIdentityUnavailableError
-        return investor_ref.strip()
+        try:
+            return validate_investor_ref(investor_ref)
+        except ValueError:
+            raise TrustedIdentityUnavailableError from None
 
     def _outcome_from_batch(
         self, batch_result: Any, *, started: float

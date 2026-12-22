@@ -439,6 +439,10 @@ def test_database_batch_failure_without_result_is_retryable(
     report = {"filename": "retry.pdf", "pdf_bytes": b"retryable request bytes"}
 
     first = _batch(report, store)["results"][0]
+    with database_batch_session_factory() as session:
+        job = session.get(Job, UUID(first["job"]["job_id"]))
+        assert job.error_code == "PROCESSING_FAILED"
+        assert job.result is None
     second = _batch(report, store)["results"][0]
 
     assert first["status"] == "failed"

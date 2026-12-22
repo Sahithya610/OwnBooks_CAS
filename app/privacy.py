@@ -15,8 +15,12 @@ _SENSITIVE_KEYS = {
     "normalized_email",
     "mobile",
     "phone",
+    "password",
+    "pdf_password",
+    "investor_ref",
 }
 _MESSAGE_KEYS = {
+    "filename",
     "errors",
     "warnings",
     "message",
@@ -29,7 +33,7 @@ _MESSAGE_KEYS = {
 }
 # Indian PAN format; matched independently of collected payload values so a
 # PAN embedded in any free-text message field is still scrubbed.
-_PAN_TEXT_PATTERN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])")
+_PAN_TEXT_PATTERN = re.compile(r"(?<![A-Za-z0-9])[A-Z]{5}\d{4}[A-Z](?![A-Za-z0-9])", re.IGNORECASE)
 # Raw folio identifiers embedded in free text. CAS folios commonly appear as
 # "folio FOL10100", "Folio: 12345678", "folio 87654321/2" or a bare
 # "FOL-20001" token. The labeled form keeps the harmless label word and
@@ -57,6 +61,27 @@ _INVESTOR_LABELED_TEXT_PATTERN = re.compile(
 )
 
 
+def redact_filename(filename: str) -> str:
+    """Use a neutral filename when the basename contains a known identifier."""
+    if any(pattern.search(filename) for pattern in (
+        _PAN_TEXT_PATTERN, _FOLIO_CODE_TEXT_PATTERN, _FOLIO_LABELED_TEXT_PATTERN
+    )):
+        return "statement.pdf"
+    return filename
+
+
+def validate_investor_ref(value: Any) -> str:
+    """Validate a trusted resolver's opaque ID against the report column."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("investor_ref must be a nonempty opaque string")
+    value = value.strip()
+    if len(value) > 100 or not value.isprintable():
+        raise ValueError("Invalid investor_ref format")
+    if _PAN_TEXT_PATTERN.search(value):
+        raise ValueError("Raw PAN values cannot be stored as investor_ref")
+    return value
+
+
 def redact_sensitive_cas_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Return a shape-preserving payload with raw investor identifiers removed.
 
@@ -76,7 +101,7 @@ def redact_sensitive_cas_payload(payload: dict[str, Any]) -> dict[str, Any]:
                 if str(key).casefold() in _SENSITIVE_KEYS and isinstance(child, str):
                     if child.strip():
                         sensitive_values.append(child.strip())
-                collect(child, str(key))
+                collect(child, str(key).casefold())
         elif isinstance(value, (list, tuple)):
             for child in value:
                 collect(child, parent_key)
@@ -116,6 +141,8 @@ def redact_sensitive_cas_payload(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, (list, tuple)):
             return [copy_and_redact(child, parent_key) for child in value]
         if isinstance(value, str) and parent_key in _MESSAGE_KEYS:
+            if parent_key == "filename":
+                value = redact_filename(value)
             return redact_text(value)
         return value
 

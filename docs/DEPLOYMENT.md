@@ -237,24 +237,48 @@ Stale `RUNNING` job claims (created when a worker is interrupted mid-processing)
 
 **HTTP upload path limitation:** the HTTP upload path (`/reports/upload`, `/v2/reports/upload`) does not run stale-job recovery automatically. If an application restart leaves a persistent upload job in the `RUNNING` state, re-submitting the same file will receive HTTP 409 until the next scheduled batch run fires recovery, or indefinitely if no scheduler is configured.
 
-**Manual recovery procedure** (run against the application database directly):
+### Manual recovery
 
-```sql
--- Identify stale RUNNING jobs
-SELECT id, report_id, started_at, claim_generation
-FROM jobs
-WHERE status = 'RUNNING'
-  AND started_at < NOW() - INTERVAL '12 hours';
+Confirm the maximum legitimate processing time and worker health before
+recovering claims. Run this from the deployed environment with its approved
+database configuration. The operation applies to all eligible jobs. It
+uses the last heartbeat, falling back to start time, and updates recovery
+metadata atomically. Adjust the timeout to match scheduler policy.
 
--- Mark them FAILED so they become retryable
-UPDATE jobs
-SET status = 'FAILED',
-    finished_at = NOW(),
-    recovery_count = recovery_count + 1,
-    error_code = COALESCE(error_code, 'STALE_JOB_RECOVERED'),
-    error_message = COALESCE(error_message, 'Manually recovered stale RUNNING job')
-WHERE status = 'RUNNING'
-  AND started_at < NOW() - INTERVAL '12 hours';
+```python
+from datetime import timedelta
+from app.services.database_job_store import DatabaseJobStore
+
+print(DatabaseJobStore().recover_stale_jobs(timedelta(hours=12)))
 ```
 
-After this update the client may re-submit the file and it will be processed normally.
+A later submission may reclaim a failed job without a result. Investigate
+repeated recoveries and any `cas_job_persistence_failure_unrecoverable` event
+before retrying. A database outage can prevent even the failure write.
+
+## 13. Deployment and release checks
+
+1. Configure the host's authenticated identity provider before enabling
+   persistence. Supply a stable, tenant-scoped opaque identifier of at most
+   100 printable characters. Leading and trailing whitespace is stripped.
+   PAN tokens within an identifier are rejected. Use neutral filenames.
+   The service filters recognizable PAN and folio formats but cannot identify
+   every personal name or arbitrary identifier in a filename or free text.
+2. Back up the database and verify restore access. With the intended
+   database selected, run `python -m alembic upgrade head` once as the
+   migration role and confirm `python -m alembic current` matches
+   `python -m alembic heads`. Run workers under a separate runtime role.
+   Keep test database variables outside the service environment.
+3. Start the configured ASGI host behind an authenticated HTTPS gateway.
+   Set request limits, disable body capture and SQL parameter logging,
+   restrict temporary storage, and agree on retention and deletion for
+   statements, results, backups and logs. Treat hashes as sensitive.
+4. Check `/health` and `/ready`. Exercise both upload routes with the
+   same valid unencrypted synthetic statement and authenticated test account.
+   Confirm one completed job, one report, redacted results and no residual
+   PDF. Repeat with another account to verify isolation. Readiness alone
+   does not exercise identity resolution or a durable write.
+5. Run a single scheduler owner. Its lock is local to a process. Monitor
+   stale claims and persistence errors. If rollout fails, stop ingestion
+   and scheduling, preserve job records, and restore a schema-compatible
+   application version. Reconcile claims before resuming traffic.

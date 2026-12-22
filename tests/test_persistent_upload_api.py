@@ -38,10 +38,11 @@ def _payload(*, is_complete=None):
     return result
 
 
-def _enable_persistent_uploads(monkeypatch, session_factory=None, *, identity="TRUSTED-ACCOUNT-42"):
+def _enable_persistent_uploads(monkeypatch, session_factory=None, *, identity="TRUSTED-ACCOUNT-42", stub_reference=True):
     monkeypatch.setattr(api.settings, "PERSISTENT_UPLOADS_ENABLED", True)
     monkeypatch.setattr(api.settings, "ARBITRAGE_REFERENCE_SOURCE", None)
-    monkeypatch.setattr(batch_processor, "load_default_reference_data", lambda: [])
+    if stub_reference:
+        monkeypatch.setattr(batch_processor, "load_default_reference_data", lambda: [])
     monkeypatch.setitem(
         api.app.dependency_overrides,
         api.get_trusted_investor_ref_provider,
@@ -302,3 +303,27 @@ def test_config_persistent_upload_setting_is_opt_in():
         .PERSISTENT_UPLOADS_ENABLED
         is True
     )
+
+
+def test_real_pdf_persists_once_across_upload_versions(
+    tmp_path, upload_session_factory, monkeypatch
+):
+    from scripts.make_synthetic_cas import generate_dataset
+    from app.db.models import Holding, Transaction
+
+    _enable_persistent_uploads(monkeypatch, upload_session_factory, stub_reference=False)
+    content = next(pdf for pdf, _ in generate_dataset(tmp_path) if pdf.stem == "cas_demo").read_bytes()
+    with TestClient(api.app) as client:
+        first = _post(client, content=content)
+        repeat = _post(client, "/v2/reports/upload", content)
+    assert first.status_code == repeat.status_code == 200
+    assert first.json()["historical_changes"]["status"] == "FIRST_REPORT"
+    assert first.json()["cas_data"]["pan"] is None
+    with upload_session_factory() as session:
+        job = session.scalars(select(Job)).one()
+        assert job.status == "COMPLETED"
+        assert job.attempts == 1
+        assert job.result.result_json["cas_data"]["pan"] is None
+        assert session.scalar(select(func.count(Report.id))) == 1
+        assert session.scalar(select(func.count(Holding.id))) > 0
+        assert session.scalar(select(func.count(Transaction.id))) > 0

@@ -603,6 +603,16 @@ def test_postgresql_claimed_completion_rolls_back_when_result_insert_fails(
     def fail_result_insert(*args, **kwargs):
         raise RuntimeError("controlled PostgreSQL result insert failure")
 
+    record_failure = PersistenceAdapter.persist_claimed_failure
+    rollback_states = []
+
+    def observe_rollback(adapter, **kwargs):
+        with postgres_session_factory() as session:
+            job = session.get(Job, kwargs["job_id"])
+            rollback_states.append((job.status, job.claim_generation))
+        return record_failure(adapter, **kwargs)
+
+    monkeypatch.setattr(PersistenceAdapter, "persist_claimed_failure", observe_rollback)
     try:
         monkeypatch.setattr(ResultRepository, "create", fail_result_insert)
         with pytest.raises(RuntimeError, match="controlled PostgreSQL result insert failure"):
@@ -616,7 +626,10 @@ def test_postgresql_claimed_completion_rolls_back_when_result_insert_fails(
         with postgres_session_factory() as verify_session:
             job = verify_session.get(Job, UUID(claimed["job_id"]))
             assert job is not None
-            assert job.status == "RUNNING"
+            assert rollback_states == [("RUNNING", claimed["claim_generation"])]
+            assert job.status == "FAILED"
+            assert job.error_code == "PERSISTENCE_FAILED"
+            assert job.claim_generation == claimed["claim_generation"]
             assert job.result is None
             assert verify_session.scalar(
                 select(func.count(Holding.id)).where(Holding.report_id == job.report_id)
@@ -629,6 +642,11 @@ def test_postgresql_claimed_completion_rolls_back_when_result_insert_fails(
             assert verify_session.scalar(
                 select(func.count(Result.id)).where(Result.job_id == job.id)
             ) == 0
+
+        retry, disposition = store.claim(claimed["idempotency_key"])
+        assert disposition == "claimed"
+        assert retry["report_id"] == claimed["report_id"]
+        assert retry["claim_generation"] > claimed["claim_generation"]
     finally:
         _cleanup_persistence_report(postgres_session_factory, investor_ref)
 

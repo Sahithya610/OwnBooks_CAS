@@ -12,15 +12,12 @@ from datetime import datetime, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+from app.privacy import validate_investor_ref
 from app.services.batch_processor import process_cas_batch
 
 
 logger = logging.getLogger(__name__)
 
-# Shared PAN-shape rule (kept local so the scheduler stays independent of the
-# application-service module): a PAN is sensitive PII and must never act as
-# an investor identity key.
-_PAN_REFERENCE_PATTERN = re.compile(r"[A-Z]{5}\d{4}[A-Z]")
 _DEFAULT_STALE_RECOVERY_AFTER = timedelta(hours=12)
 
 
@@ -372,15 +369,12 @@ class DailyCASScheduler:
                 raise RuntimeError(
                     "Scheduled report is missing trusted investor identity"
                 ) from exc
-            if (
-                not isinstance(investor_ref, str)
-                or not investor_ref.strip()
-                or _PAN_REFERENCE_PATTERN.fullmatch(investor_ref.strip().upper())
-            ):
+            try:
+                identity_by_report[id(report)] = validate_investor_ref(investor_ref)
+            except ValueError:
                 raise RuntimeError(
                     "Scheduled report is missing trusted investor identity"
-                )
-            identity_by_report[id(report)] = investor_ref.strip()
+                ) from None
         return identity_by_report
 
     def _run_scheduled_job(self):

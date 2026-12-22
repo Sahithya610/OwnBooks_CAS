@@ -32,7 +32,7 @@ from app.services.fund_matcher import (
     load_default_reference_data,
 )
 from app.services.job_store import DATABASE_JOB_STATUS, InMemoryJobStore
-from app.privacy import redact_result_for_response
+from app.privacy import redact_filename, redact_result_for_response, validate_investor_ref
 from app.upload_security import (
     PDFUploadTooLargeError,
     get_max_pdf_upload_size_bytes,
@@ -492,7 +492,7 @@ def process_cas_batch(
 
     for index, report in enumerate(reports):
         filename = report.get("filename") if isinstance(report, dict) else None
-        filename = filename if isinstance(filename, str) else None
+        filename = redact_filename(filename) if isinstance(filename, str) else None
         temp_path = None
         job_started = time.perf_counter()
         counts = {
@@ -512,11 +512,8 @@ def process_cas_batch(
                     raise ValueError(
                         "report_values_provider file_hash must match the input PDF"
                     )
-                investor_ref = report_values.get("investor_ref")
-                if not isinstance(investor_ref, str) or not investor_ref.strip():
-                    raise ValueError(
-                        "report_values_provider must supply a nonempty investor_ref"
-                    )
+                investor_ref = validate_investor_ref(report_values.get("investor_ref"))
+                report_values = {**report_values, "investor_ref": investor_ref}
             else:
                 investor_ref = None
             idempotency_key = _make_idempotency_key(
@@ -626,6 +623,7 @@ def process_cas_batch(
             })
             continue
 
+        completing = False
         try:
             job = job_store.mark_running(job["job_id"])
             logger.info(
@@ -636,6 +634,7 @@ def process_cas_batch(
                 raise ReferenceDataError from reference_error
 
             filename, pdf_path, pdf_bytes, password = _report_input(report)
+            filename = redact_filename(filename)
             if pdf_bytes is not None:
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_file:
                     temp_file.write(pdf_bytes)
@@ -665,10 +664,11 @@ def process_cas_batch(
             duration = time.perf_counter() - job_started
             is_success = result["is_valid"]
             if is_success:
-                successful += 1
+                completing = True
                 job = job_store.complete(
                     job["job_id"], result, counts, duration
                 )
+                successful += 1
                 persisted_result = job.get("result") if isinstance(job, dict) else None
                 historical_changes = (
                     persisted_result.get("historical_changes")
@@ -690,13 +690,13 @@ def process_cas_batch(
                     },
                 )
             else:
-                failed += 1
                 job = job_store.fail(
                     job["job_id"],
                     counts,
                     duration,
                     result=result,
                 )
+                failed += 1
                 logger.error(
                     "CAS report job failed validation",
                     extra={
@@ -724,15 +724,22 @@ def process_cas_batch(
             classification = classify_report_exception(exc)
             code, message = classification.code, classification.message
             duration = time.perf_counter() - job_started
-            try:
-                job = job_store.fail(
-                    job["job_id"],
-                    counts,
-                    duration,
-                )
-                public_job = _public_job(job)
-            except Exception:
-                public_job = _public_job(job)
+            terminal_payload = getattr(exc, "job_payload", None) if completing else None
+            if isinstance(terminal_payload, dict):
+                # Some durable stores record terminal persistence failure
+                # before raising. Do not issue a second transition with the
+                # default PROCESSING_FAILED classification.
+                public_job = _public_job(terminal_payload)
+            else:
+                try:
+                    job = job_store.fail(
+                        job["job_id"],
+                        counts,
+                        duration,
+                    )
+                    public_job = _public_job(job)
+                except Exception:
+                    public_job = _public_job(job)
             logger.error(
                 "CAS report job failed",
                 extra={

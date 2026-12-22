@@ -491,7 +491,8 @@ def test_historical_comparison_failure_rolls_back_all_completion_writes(
 
     with database_job_store_session_factory() as verify_session:
         job = verify_session.get(Job, UUID(claimed["job_id"]))
-        assert job.status == "RUNNING"
+        assert job.status == "FAILED"
+        assert job.error_code == "PERSISTENCE_FAILED"
         assert job.result is None
         assert verify_session.scalar(select(func.count(Holding.id))) == 0
         assert verify_session.scalar(select(func.count(Transaction.id))) == 0
@@ -616,7 +617,8 @@ def test_completion_rolls_back_holdings_when_later_mapping_fails(
 
     with database_job_store_session_factory() as verify_session:
         job = verify_session.get(Job, UUID(claimed["job_id"]))
-        assert job.status == "RUNNING"
+        assert job.status == "FAILED"
+        assert job.error_code == "PERSISTENCE_FAILED"
         assert job.result is None
         assert verify_session.scalar(select(func.count(Holding.id))) == 0
         assert verify_session.scalar(select(func.count(Transaction.id))) == 0
@@ -644,7 +646,8 @@ def test_completion_rolls_back_flushed_records_when_result_insert_fails(
 
     with database_job_store_session_factory() as verify_session:
         job = verify_session.get(Job, UUID(claimed["job_id"]))
-        assert job.status == "RUNNING"
+        assert job.status == "FAILED"
+        assert job.error_code == "PERSISTENCE_FAILED"
         assert job.result is None
         assert job.report_id == job.report.id
         assert verify_session.scalar(select(func.count(Holding.id))) == 0
