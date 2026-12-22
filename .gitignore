@@ -8,6 +8,14 @@ venv/
 .env.*
 !.env.example
 .coverage
-/*.pdf
+# Already tracked synthetic fixtures stay tracked. Keep new statements and
+# local database copies out of ordinary git add operations at any depth.
+*.pdf
+*.PDF
+*.sqlite
+*.sqlite3
+*.db
+*.dump
+*.log
 
 benchmark-results/

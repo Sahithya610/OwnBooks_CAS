@@ -52,23 +52,24 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["filename"] == pdf_path.name
-    # Privacy contract: raw investor identifiers never leave the service,
-    # but the legacy response shape keeps every key with a null value.
-    assert result["cas_data"]["investor_name"] is None
-    assert result["cas_data"]["pan"] is None
+    assert result["schema_version"] == "2.0"
+    assert "cas_data" not in result
+    assert result["investor_ref"] is None
+    assert result["report_id"] is None
+    assert result["processing_id"]
     assert expected["investor"]["name"] not in response.text
     assert expected["investor"]["pan"] not in response.text
-    assert len(result["cas_data"]["schemes"]) == expected["scheme_count"]
-    assert sum(len(s["transactions"]) for s in result["cas_data"]["schemes"]) == expected["transaction_count"]
+    assert len(result["schemes"]) == expected["scheme_count"]
+    assert sum(len(s["cas"]["transactions"]) for s in result["schemes"]) == expected["transaction_count"]
     assert PASSWORD not in response.text
 
     expected_error = _FIXTURE_EXPECTED_ERRORS.get(fixture)
     if expected_error:
         assert result["is_valid"] is False
         assert result["is_complete"] is False
-        assert any(expected_error in error for error in result["errors"])
+        assert any(expected_error in error["message"] and error["stage"] == "validation" for error in result["errors"])
         # Validation is a gate: invalid data never reaches any financial stage.
-        assert result["matching_result"] is None
+        assert all(row["match"]["status"] == "INVALID" for row in result["schemes"])
         assert result["transaction_analysis"] is None
         assert result["switch_analysis"] is None
         return
@@ -76,15 +77,16 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert result["errors"] == []
     assert result["is_valid"] is True
     assert result["is_complete"] is True
-    parsed_schemes = result["cas_data"]["schemes"]
+    parsed_schemes = [{**row, **row["cas"]} for row in result["schemes"]]
     analyses = result["transaction_analysis"]["scheme_summaries"]
     assert len(analyses) == expected["scheme_count"]
 
     def _row_key(row):
+        value = row.get("valuation", row.get("current_value"))
         return (
             row.get("scheme_name") or "",
             row.get("isin") or "",
-            row.get("valuation") if isinstance(row.get("valuation"), (int, float)) else 0,
+            value if isinstance(value, (int, float)) else 0,
         )
 
     # Raw folio numbers are redacted, so rows are paired by non-sensitive
@@ -99,9 +101,9 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert len(parsed_rows) == len(expected_rows) == expected["scheme_count"]
     for extracted, source in zip(parsed_rows, expected_rows):
         assert extracted["scheme_name"] == source["scheme_name"]
-        assert extracted["folio"] is None
+        assert "folio" not in extracted
         assert extracted["closing_units"] == pytest.approx(source["closing_units"])
-        assert extracted["nav"] == pytest.approx(source["nav"])
+        assert extracted["closing_nav"] == pytest.approx(source["nav"])
         assert extracted["valuation"] == pytest.approx(source["valuation"])
         assert source["folio"] not in response.text
     for summary, source in zip(summary_rows, expected_rows):
@@ -121,23 +123,23 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert result["transaction_analysis"]["total_invested_amount"] == pytest.approx(external_amounts)
     assert result["transaction_analysis"]["total_current_value"] == pytest.approx(current_value)
 
-    matching = result["matching_result"]
-    assert set(matching) == {
-        "matched", "unmatched", "total_schemes", "matched_count", "unmatched_count"
-    }
-    assert matching["matched_count"] + matching["unmatched_count"] == expected["scheme_count"]
-    assert matching["total_schemes"] == expected["scheme_count"]
+    matched = [row for row in result["schemes"] if row["status"] == "MATCHED"]
+    unmatched = [row for row in result["schemes"] if row["status"] == "UNMATCHED"]
+    assert len(matched) + len(unmatched) == expected["scheme_count"]
+    for row in result["schemes"]:
+        assert row["transaction_analysis"]["current_value"] == pytest.approx(row["cas"]["valuation"])
+        assert row["opportunity_analysis"]["enabled"] is False
     assert all(
-        row["match_method"] == "ISIN" and row["match_status"] == "MATCHED"
-        for row in matching["matched"]
+        row["match"]["method"] == "ISIN" and row["match"]["status"] == "MATCHED"
+        for row in matched
     )
     assert all(
-        row["match_status"] == "UNMATCHED"
-        and row["match_reason"] in {"missing_isin", "isin_not_found", "empty_reference_data"}
-        for row in matching["unmatched"]
+        row["match"]["status"] == "UNMATCHED"
+        and row["match"]["reason"] in {"missing_isin", "isin_not_found", "empty_reference_data"}
+        for row in unmatched
     )
     switch = result["switch_analysis"]
-    assert len(switch["candidates"]) == matching["unmatched_count"]
+    assert len(switch["candidates"]) == len(unmatched)
     assert switch["total_potential_value"] == pytest.approx(
-        sum(scheme["valuation"] for scheme in matching["unmatched"])
+        sum(row["cas"]["valuation"] for row in unmatched)
     )

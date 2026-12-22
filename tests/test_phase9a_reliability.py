@@ -1,12 +1,9 @@
 """Phase 9A reliability tests: upload cleanup, persistence rollback, historical
 comparison failure, and scheduler identity-resolver observability."""
 
-import hashlib
 import logging
 import os
-import threading
 from datetime import timedelta
-from decimal import Decimal
 from uuid import UUID
 
 import pytest
@@ -15,11 +12,9 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 import app.main as api
-from app.db.models import Holding, Job, Report, Result, Transaction
-from app.db.persistence import PersistenceAdapter
-from app.db.repositories.result import ResultRepository
+from app.db.models import Holding, Job, Result, Transaction
 from app.db.session import Base
-from app.scheduler import DailyCASScheduler, SchedulerConfig, SchedulerExecutionInProgress
+from app.scheduler import DailyCASScheduler, SchedulerConfig
 from app.services import batch_processor
 from app.services.database_job_store import DatabaseJobStore
 

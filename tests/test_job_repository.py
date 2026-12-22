@@ -7,7 +7,7 @@ import sqlite3
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import sessionmaker
 
 from app.db.models import Job, Report, Result
 from app.db.repositories.job import JobRepository
@@ -401,7 +401,7 @@ def test_update_status_rejects_terminal_transition_without_claim(job_session_fac
     with job_session_factory() as session:
         report = _create_report(session)
         job = JobRepository(session).create(report.id)
-        with pytest.raises(ValueError, match="Use claim\(\) and finish\(\)"):
+        with pytest.raises(ValueError, match=r"Use claim\(\) and finish\(\)"):
             JobRepository(session).update_status(job, status="COMPLETED")
 
 

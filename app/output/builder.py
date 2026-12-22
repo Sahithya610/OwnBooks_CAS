@@ -1,7 +1,6 @@
 """Build the versioned public response from Member 1's processing payload."""
 
 import math
-from decimal import Decimal
 from typing import Any
 
 from app.output.schemas import (
@@ -114,13 +113,6 @@ def _cas_details(scheme: dict, statement_period, *, is_valid: bool) -> CASDetail
         as_of=as_of,
         transactions=[_transaction(item, is_valid=is_valid) for item in transactions],
     )
-
-
-def _scheme_analysis(summaries: list[dict], scheme: dict) -> dict | None:
-    for summary in summaries:
-        if isinstance(summary, dict) and _same_scheme(summary, scheme):
-            return summary
-    return None
 
 
 def _analysis_model(summary: dict | None) -> SchemeTransactionAnalysisSchema | None:
@@ -237,7 +229,7 @@ def _map_scheme(scheme, matched_rows, unmatched_rows, analysis_summaries, statem
         arbitrage=arbitrage,
         match=match,
         comparison=comparison,
-        transaction_analysis=_analysis_model(_scheme_analysis(analysis_summaries, scheme)),
+        transaction_analysis=_analysis_model(_take_scheme_row(analysis_summaries, scheme)),
         status=status,
     )
 
@@ -325,12 +317,14 @@ def build_cas_response(
         switch_model = None
 
     errors = _error_items(processing_result.get("errors", []), stage="validation")
+    # Redacted folios can share an ISIN. Consume each summary once in input order.
+    remaining_summaries = list(summaries)
     mapped_schemes = [
         _map_scheme(
             scheme,
             matched_rows,
             unmatched_rows,
-            summaries,
+            remaining_summaries,
             cas_data.get("statement_period"),
             is_valid,
         )
@@ -339,6 +333,18 @@ def build_cas_response(
     ]
     if len(mapped_schemes) != len(schemes):
         raise ValueError("Each CAS scheme must be an object")
+
+    warnings = _error_items(processing_result.get("warnings", []), stage="processing")
+    for index, scheme in enumerate(mapped_schemes):
+        comparison = scheme.comparison
+        code = comparison.status
+        if code in {None, "MATCHED", "DIFFERENCE_FOUND"}:
+            code = "STALE_WARNING" if comparison.freshness == "STALE_WARNING" else None
+        if code:
+            warnings.append(ErrorSchema(
+                stage="nav_comparison", code=code,
+                message=f"Check schemes[{index}].comparison for NAV reference details.",
+            ))
 
     result = CASResponseSchema.model_validate({
         "processing_id": processing_id or processing_result.get("processing_id"),
@@ -368,6 +374,6 @@ def build_cas_response(
         "switch_analysis": switch_model,
         "historical_changes": historical_changes,
         "errors": errors,
-        "warnings": _error_items(processing_result.get("warnings", []), stage="processing"),
+        "warnings": warnings,
     })
     return result

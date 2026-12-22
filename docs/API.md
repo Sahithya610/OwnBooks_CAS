@@ -8,7 +8,6 @@ This document describes the HTTP interface currently exposed by `app.main:app`. 
 | GET | `/health` | 200 | Process liveness. |
 | GET | `/ready` | 200 or 503 | Reference data and scheduler readiness. |
 | POST | `/reports/upload` | 200 or documented error status | Process one CAS PDF. |
-| POST | `/v2/reports/upload` | 200 or documented error status | Process one CAS PDF and return the validated standardized response. |
 | GET | `/openapi.json` | 200 | FastAPI generated OpenAPI description. |
 | GET | `/docs` | 200 | Swagger UI. |
 | GET | `/docs/oauth2-redirect` | 200 | FastAPI Swagger UI helper route. |
@@ -40,7 +39,7 @@ Liveness check only. It does not check reference files, the scheduler, or the da
 
 ## `GET /ready`
 
-Checks whether the bundled arbitrage reference CSV can be loaded and validated. It also reports scheduler status. Database availability is not checked because the upload pipeline does not use the database.
+Checks the configured CSV or database reference source and scheduler status. Does not test identity resolution or persistence writes.
 
 **200 response**
 
@@ -72,7 +71,7 @@ The exact check values depend on the failed dependency. Internal exception messa
 
 ## `POST /reports/upload`
 
-Processes one CAS PDF. The request and response are the current integration contract; no Pydantic response model is applied.
+Processes one CAS PDF. FastAPI validates successful responses with `CASResponseSchema` (schema version `2.0`).
 
 ### Request fields
 
@@ -93,112 +92,38 @@ Do not put real passwords in shell history or client logs. The API does not retu
 
 ### Successful HTTP response
 
-HTTP 200 means the document was processed and the response is available. It does **not** mean CAS validation succeeded; inspect `is_valid` and `errors`.
+**Breaking migration.** Clients using the old versioned URL must post to
+`/reports/upload`. Clients consuming the raw dictionary must read
+`schemes[].cas` for holding values and transactions and `schemes[].match`
+for matching decisions. The old `cas_data` and `matching_result` fields
+are internal. Read `errors[].message` and `warnings[].code` for findings.
 
-```json
-{
-  "filename": "statement.pdf",
-  "cas_data": {
-    "investor_name": "REDACTED",
-    "pan": "REDACTED",
-    "schemes": [
-      {
-        "amc": "Example AMC",
-        "scheme_name": "Example Arbitrage Fund - Direct Growth",
-        "scheme_code": "800001",
-        "isin": "INF000ARB001",
-        "folio": "FOL-1001",
-        "opening_units": null,
-        "closing_units": 10.0,
-        "nav": 11.5,
-        "valuation": 115.0,
-        "transactions": [
-          {
-            "date": "01-04-2026",
-            "type": "Purchase",
-            "amount": 115.0,
-            "units": 10.0,
-            "nav": 11.5
-          }
-        ]
-      }
-    ]
-  },
-  "errors": [],
-  "is_valid": true,
-  "matching_result": {
-    "matched": [
-      {
-        "match_method": "ISIN",
-        "match_status": "MATCHED",
-        "cas_scheme": {"scheme_name": "Example Arbitrage Fund - Direct Growth"},
-        "reference_fund": {
-          "amc": "Example AMC",
-          "isin": "INF000ARB001",
-          "nav": 11.23
-        },
-        "nav_comparison": {
-          "cas_nav": 11.5,
-          "reference_nav": 11.23,
-          "difference": 0.27
-        }
-      }
-    ],
-    "unmatched": [],
-    "total_schemes": 1,
-    "matched_count": 1,
-    "unmatched_count": 0
-  },
-  "transaction_analysis": {
-    "investor_name": "REDACTED",
-    "scheme_summaries": [
-      {
-        "isin": "INF000ARB001",
-        "folio": "FOL-1001",
-        "scheme_name": "Example Arbitrage Fund - Direct Growth",
-        "total_purchase_amount": 115.0,
-        "total_sip_amount": 0,
-        "total_redemption_amount": 0,
-        "total_switch_in_amount": 0,
-        "total_switch_out_amount": 0,
-        "net_invested_amount": 115.0,
-        "net_units": 10.0,
-        "current_value": 115.0,
-        "closing_units": 10.0,
-        "units_difference": 0.0,
-        "units_match": true
-      }
-    ],
-    "total_invested_amount": 115.0,
-    "total_current_value": 115.0
-  },
-  "switch_analysis": {
-    "candidates": [],
-    "total_potential_value": 0
-  }
-}
-```
+Direct mode generates a processing UUID and UTC completion timestamp per
+request. Report ID, investor reference and history are null. With persistent
+uploads enabled, the processing ID is the job ID. The report ID, original
+completion time and trusted opaque account reference accompany successful
+results. Identical completed submissions within the same account and
+configuration reuse the job. See [deployment](DEPLOYMENT.md) for encrypted
+PDF replay limits. No investor identity is accepted from multipart fields.
 
-The abbreviated `cas_scheme` above is illustrative. In a real response, matched records contain the complete original scheme object. The response also contains investor data and financial holdings, so consumers must treat it as sensitive.
+Direct validation failures return HTTP 200 with `validation_status: INVALID`,
+structured errors and null transaction and switch analyses. Persistent
+validation failures return 422. For valid statements check `is_complete`
+before inferring missing holdings. Historical comparisons use the preceding
+completed upload for this account, ordered by receipt time and report ID.
 
-When CAS validation fails, the endpoint still returns HTTP 200 with parsed `cas_data`, `errors`, `is_valid: false`, and `null` for `matching_result`, `transaction_analysis`, and `switch_analysis`. Invalid or incomplete data is not sent to those downstream stages.
+Inspect `comparison.status`, freshness, dates and tolerance before using a
+NAV observation. A difference is never a profit estimate. Switch candidates
+represent unmatched holdings and their total is a valuation.
 
-## `POST /v2/reports/upload`
-
-This versioned endpoint calls the same `process_cas_pdf` workflow as `/reports/upload`, then maps its raw processing dictionary through `build_cas_response` and validates the result with `CASResponseSchema`. The original route remains unchanged for existing clients.
-
-The standardized response omits `investor_name` and PAN. `processing_id`, `report_id`, `processing_date`, and `investor_ref` are `null` until a caller supplies them; the upload processor does not currently originate these values, and this endpoint does not manufacture them or derive an investor reference from personal data.
-
-Financial values are JSON numbers. A successful processing attempt has `status: "COMPLETED"` even when CAS validation fails; inspect `validation_status` and `is_valid` to distinguish invalid CAS from processing failure. A matched fund includes its matching method and observed NAV difference. The `comparison.fields[].equal` value remains `null` because no manager-approved equality tolerance is defined.
-
-Example (illustrative test data):
+Example excerpt using illustrative values
 
 ```json
 {
   "schema_version": "2.0",
-  "processing_id": null,
+  "processing_id": "9e1db336-e701-46a6-ab39-14be2608f019",
   "report_id": null,
-  "processing_date": null,
+  "processing_date": "2026-12-15T15:00:00+00:00",
   "investor_ref": null,
   "filename": "statement.pdf",
   "status": "COMPLETED",
@@ -256,20 +181,6 @@ Example (illustrative test data):
 }
 ```
 
-This schema is JSON-compatible with the existing `PersistenceAdapter.persist_processing(..., processing_result=...)` argument through `response.model_dump(mode="json")`. The v2 route does not write to the database.
-
-```json
-{
-  "filename": "statement.pdf",
-  "cas_data": {"investor_name": "REDACTED", "pan": "REDACTED", "schemes": []},
-  "errors": ["Missing ISIN for Example Fund (folio FOL-1001) (field 'isin')"],
-  "is_valid": false,
-  "matching_result": null,
-  "transaction_analysis": null,
-  "switch_analysis": null
-}
-```
-
 An empty but valid CAS has `schemes: []`, `errors: []`, `is_valid: true`, zero matching counts, and transaction totals of zero.
 
 ### HTTP errors
@@ -277,14 +188,15 @@ An empty but valid CAS has `schemes: []`, `errors: []`, `is_valid: true`, zero m
 | Status | Meaning | Example detail |
 |---:|---|---|
 | 400 | Bad filename, empty/non-PDF content, unreadable/corrupt PDF, missing/incorrect password, scanned content requiring OCR, or unsupported parse layout | `{"detail":"The PDF password is incorrect"}` |
+| 409 | Duplicate processing in progress or job cannot be reclaimed | `{"detail":"The request could not be processed"}` |
 | 413 | PDF or multipart body exceeds configured limits | `{"detail":"Uploaded PDF exceeds the maximum allowed size"}` or `{"detail":"Upload request exceeds the configured size limit"}` |
 | 422 | Invalid request shape or structurally invalid CAS data reaches matcher validation | `{"detail":"Invalid request"}` |
 | 500 | Unexpected processing or matching failure | `{"detail":"CAS processing could not be completed"}` or `{"detail":"Fund matching could not be completed"}` |
-| 503 | Bundled reference data is unavailable/invalid, or readiness dependency is unavailable | `{"detail":"Fund reference data is unavailable or invalid"}` |
+| 503 | Unavailable reference data, trusted identity, or persistence dependency | `{"detail":"Fund reference data is unavailable or invalid"}` |
 
-Error messages are sanitized and do not include stack traces, filesystem paths, supplied passwords, or raw exception messages. The normal HTTP 200 validation-error response includes the parser's validation strings and the parsed CAS payload; it should only be sent to an authorized caller.
+Error messages are sanitized and do not include stack traces, filesystem paths, supplied passwords, or raw exception messages. Only authorized callers should receive financial data.
 
-## Matcher result semantics
+## Internal matcher result semantics
 
 Matched entries contain `match_method`, `match_status`, `cas_scheme`, `reference_fund`, and `nav_comparison`. Exact normalized ISIN matching is primary. `SCHEME_CODE` matching is a secondary direct-service option only when ISIN is missing and the two records share an explicit scheme-code namespace; conflicting present ISINs are never overridden. The upload parser currently does not populate scheme-code namespaces and the upstream CAS validator rejects missing ISINs, so this fallback is not available through the upload endpoint.
 

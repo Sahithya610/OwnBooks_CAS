@@ -75,9 +75,6 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
         return real_reader(path, password=password)
 
     monkeypatch.setattr(cas_processor, "extract_text_from_pdf", recording_reader)
-    monkeypatch.setattr(cas_processor, "match_funds", lambda cas_data: {"matched": []})
-    monkeypatch.setattr(cas_processor, "analyze_transactions", lambda cas_data: {"analyzed": True})
-    monkeypatch.setattr(cas_processor, "identify_switch_candidates", lambda cas_data, result: [])
 
     files = {"file": ("protected.pdf", pdf_content, "application/pdf")}
     form_data = {} if password is None else {"password": password}
@@ -88,11 +85,9 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
     if expected_detail:
         assert expected_detail in response.json()["detail"]
     else:
-        # Privacy contract since Phase 6D: the legacy v1 payload keeps its
-        # shape while raw investor identifiers are redacted to null.
-        payload = response.json()["cas_data"]
-        assert payload["investor_name"] is None
-        assert payload["pan"] is None
+        payload = response.json()
+        assert "investor_name" not in payload
+        assert "pan" not in payload
         assert "Avery Example" not in response.text
         assert "ABCDE1234F" not in response.text
     assert PASSWORD not in response.text
@@ -100,17 +95,13 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
     assert all(not os.path.exists(path) for path in temporary_paths)
 
 
-def test_upload_endpoint_remains_compatible_with_unencrypted_pdfs(tmp_path, monkeypatch):
+def test_upload_endpoint_remains_compatible_with_unencrypted_pdfs(tmp_path):
     import app.main as api
-    from app.services import cas_processor
 
     pdf_path = next(
         pdf for pdf, _ in generate_dataset(tmp_path)
         if pdf.stem == "cas_demo"
     )
-    monkeypatch.setattr(cas_processor, "match_funds", lambda cas_data: {"matched": []})
-    monkeypatch.setattr(cas_processor, "analyze_transactions", lambda cas_data: {"analyzed": True})
-    monkeypatch.setattr(cas_processor, "identify_switch_candidates", lambda cas_data, result: [])
 
     with TestClient(api.app) as client:
         response = client.post(
@@ -119,14 +110,12 @@ def test_upload_endpoint_remains_compatible_with_unencrypted_pdfs(tmp_path, monk
         )
 
     assert response.status_code == 200
-    # Privacy contract since Phase 6D: raw investor identifiers are nulled in
-    # the legacy response while holdings and financial fields stay intact.
-    payload = response.json()["cas_data"]
-    assert payload["investor_name"] is None
-    assert payload["pan"] is None
+    payload = response.json()
+    assert "investor_name" not in payload
+    assert "pan" not in payload
     assert payload["schemes"]
     for scheme in payload["schemes"]:
-        assert scheme["folio"] is None
-        assert scheme["closing_units"] is not None
+        assert "folio" not in scheme
+        assert scheme["cas"]["closing_units"] is not None
     assert "Avery Example" not in response.text
     assert "ABCDE1234F" not in response.text

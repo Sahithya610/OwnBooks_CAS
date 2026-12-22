@@ -15,6 +15,7 @@ os.environ["DATABASE_URL"] = os.environ.get(
 from app.config import settings as app_settings
 
 app_settings.ARBITRAGE_REFERENCE_SOURCE = None
+app_settings.PERSISTENT_UPLOADS_ENABLED = False
 
 from app.db import models  # noqa: F401 - register all mapped tables
 from app.db.session import Base, engine

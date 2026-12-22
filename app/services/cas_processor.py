@@ -24,7 +24,7 @@ from app.services.fund_matcher import (
 )
 from app.services.switch_analyzer import identify_switch_candidates
 from app.services.transaction_analyzer import analyze_transactions
-from app.normalization.normalize import normalize_isin
+from app.normalization.normalize import normalize_cas_data, normalize_isin
 
 
 class EmptyPDFTextError(ValueError):
@@ -160,6 +160,20 @@ def _compare_matched_scheme(
                 }
                 matched_row["nav_comparison_result"] = _comparison_payload(result)
                 return
+            except ReferenceDataError:
+                raise
+            except Exception as exc:
+                raise ReferenceDataError("Reference NAV lookup failed") from exc
+
+            # None means no eligible NAV. Reject malformed or unrelated
+            # observations before copying their values into the response.
+            if observation is not None:
+                if not isinstance(observation, dict) or not {"nav", "nav_date"} <= observation.keys():
+                    raise ReferenceDataError("Invalid reference NAV observation")
+                if "isin" in observation and normalize_isin(observation["isin"]) != normalized_isin:
+                    raise ReferenceDataError("Reference NAV belongs to a different ISIN")
+                if reference_source and observation.get("source", reference_source) != reference_source:
+                    raise ReferenceDataError("Reference NAV belongs to a different source")
             _sync_reference_fund_observation(
                 reference_fund, observation, reference_source
             )
@@ -222,7 +236,7 @@ def process_cas_pdf(
     if not text.strip():
         raise EmptyPDFTextError("Could not extract text from PDF")
 
-    cas_data = parse_cas_text(text)
+    cas_data = normalize_cas_data(parse_cas_text(text))
     errors = validate_cas(cas_data)
     completeness_evidence = statement_completeness_evidence(text, cas_data)
     is_complete = False if errors else completeness_evidence

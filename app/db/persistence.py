@@ -133,6 +133,9 @@ class PersistenceAdapter:
                 job.id,
                 claim_generation,
                 status="COMPLETED",
+                # Resolve the prior failed write without erasing recovery
+                # diagnostics such as STALE_JOB_RECOVERED.
+                clear_errors=job.error_code == "PERSISTENCE_FAILED",
                 items_total=items_total,
                 items_processed=items_processed,
                 items_failed=items_failed,
@@ -140,14 +143,9 @@ class PersistenceAdapter:
             if not finish.finished or finish.job is None:
                 raise RuntimeError(f"Job ownership was lost before completion: {finish.reason}")
 
-            # Run historical comparison inside a nested savepoint so a
-            # comparison failure can roll back only this step and allow the
-            # caller to record a clean FAILED state rather than leaving the
-            # job RUNNING. The job has already been finished as COMPLETED by
-            # this point; a comparison error re-raises and the outer
-            # _atomic() block rolls back the entire completion write,
-            # reverting the job to RUNNING. The caller (DatabaseJobStore)
-            # must then call persist_claimed_failure.
+            # Comparison uses the completed snapshot in this transaction.
+            # An exception rolls back completion and the error reset together.
+            # DatabaseJobStore then records failure under the same claim.
             historical = HistoricalComparisonService(self.session).compare_report(
                 report.id, report.investor_ref
             )

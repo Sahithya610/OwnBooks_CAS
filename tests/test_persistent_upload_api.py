@@ -63,7 +63,7 @@ def _post(client, route="/reports/upload", content=b"%PDF-1.4\napi persistent up
     )
 
 
-def test_persistent_v1_upload_creates_job_and_returns_first_report_history(
+def test_persistent_upload_creates_job_and_returns_first_report_history(
     upload_session_factory, monkeypatch
 ):
     _enable_persistent_uploads(monkeypatch, upload_session_factory)
@@ -86,7 +86,7 @@ def test_persistent_v1_upload_creates_job_and_returns_first_report_history(
         assert jobs[0].result.result_json["historical_changes"]["status"] == "FIRST_REPORT"
 
 
-def test_persistent_v2_upload_returns_persisted_historical_comparison(
+def test_persistent_incomplete_upload_returns_persisted_historical_comparison(
     upload_session_factory, monkeypatch
 ):
     _enable_persistent_uploads(monkeypatch, upload_session_factory)
@@ -97,14 +97,14 @@ def test_persistent_v2_upload_returns_persisted_historical_comparison(
     )
 
     with TestClient(api.app) as client:
-        response = _post(client, "/v2/reports/upload")
+        response = _post(client)
 
     assert response.status_code == 200, response.text
     assert response.json()["historical_changes"]["status"] == "INCOMPLETE"
     assert "cas_data" not in response.json()
 
 
-def test_compared_historical_result_is_returned_by_v2_route(monkeypatch):
+def test_compared_historical_result_is_returned_by_upload_route(monkeypatch):
     _enable_persistent_uploads(monkeypatch, session_factory=lambda: None)
     result = _payload()
     result["historical_changes"] = {
@@ -124,7 +124,7 @@ def test_compared_historical_result_is_returned_by_v2_route(monkeypatch):
     )
 
     with TestClient(api.app) as client:
-        response = _post(client, "/v2/reports/upload")
+        response = _post(client)
 
     assert response.status_code == 200, response.text
     assert response.json()["historical_changes"]["status"] == "COMPARED"
@@ -305,7 +305,47 @@ def test_config_persistent_upload_setting_is_opt_in():
     )
 
 
-def test_real_pdf_persists_once_across_upload_versions(
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("failure", ["missing_rows", "timeout", "malformed", "wrong_isin", "wrong_source"])
+def test_configured_reference_failures_never_fall_back_or_publish_a_match(
+    upload_session_factory, monkeypatch, persistent, failure
+):
+    from pathlib import Path
+    from app.db.models import Result
+
+    class Provider:
+        source = "provider-a"
+
+        def get_reference_data(self):
+            if failure == "missing_rows":
+                return None
+            return [{"isin": " inf000cdf001 ", "nav": 125.5}]
+
+        def get_nav_on_or_before(self, isin, statement_date, source):
+            if failure == "timeout":
+                raise TimeoutError("private provider detail")
+            if failure == "malformed":
+                return "private provider detail"
+            return {
+                "isin": "INF000CDF002" if failure == "wrong_isin" else isin,
+                "source": "other" if failure == "wrong_source" else source,
+                "nav": 125.5,
+                "nav_date": statement_date,
+            }
+
+    if persistent:
+        _enable_persistent_uploads(monkeypatch, upload_session_factory, stub_reference=False)
+    monkeypatch.setitem(api.app.dependency_overrides, api.get_reference_provider, Provider)
+    pdf = Path(__file__).resolve().parents[1] / "data" / "synthetic_cas" / "cas_demo.pdf"
+    with TestClient(api.app) as client:
+        response = _post(client, content=pdf.read_bytes())
+    assert response.status_code == 503
+    assert "private provider detail" not in response.text
+    with upload_session_factory() as session:
+        assert session.scalar(select(func.count(Result.id))) == 0
+
+
+def test_real_pdf_persists_once_on_repeated_upload(
     tmp_path, upload_session_factory, monkeypatch
 ):
     from scripts.make_synthetic_cas import generate_dataset
@@ -315,15 +355,81 @@ def test_real_pdf_persists_once_across_upload_versions(
     content = next(pdf for pdf, _ in generate_dataset(tmp_path) if pdf.stem == "cas_demo").read_bytes()
     with TestClient(api.app) as client:
         first = _post(client, content=content)
-        repeat = _post(client, "/v2/reports/upload", content)
+        repeat = _post(client, content=content)
     assert first.status_code == repeat.status_code == 200
     assert first.json()["historical_changes"]["status"] == "FIRST_REPORT"
-    assert first.json()["cas_data"]["pan"] is None
+    assert "cas_data" not in first.json()
+    assert first.json() == repeat.json()
+    assert first.json()["investor_ref"] == "TRUSTED-ACCOUNT-42"
     with upload_session_factory() as session:
         job = session.scalars(select(Job)).one()
         assert job.status == "COMPLETED"
         assert job.attempts == 1
+        assert first.json()["processing_id"] == str(job.id)
+        assert first.json()["report_id"] == str(job.report_id)
         assert job.result.result_json["cas_data"]["pan"] is None
         assert session.scalar(select(func.count(Report.id))) == 1
         assert session.scalar(select(func.count(Holding.id))) > 0
         assert session.scalar(select(func.count(Transaction.id))) > 0
+
+
+def test_upload_history_scoped_to_authenticated_account(
+    tmp_path, upload_session_factory, monkeypatch
+):
+    from scripts.make_synthetic_cas import generate_dataset
+
+    pdfs = {path.stem: path.read_bytes() for path, _ in generate_dataset(tmp_path)}
+    with TestClient(api.app) as client:
+        def upload(account, fixture):
+            _enable_persistent_uploads(
+                monkeypatch, upload_session_factory, identity=account, stub_reference=False
+            )
+            response = _post(client, content=pdfs[fixture])
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        first = upload("ACCOUNT-A", "cas_demo")
+        other = upload("ACCOUNT-B", "cas_demo")
+        latest = upload("ACCOUNT-A", "cas_opening_balance")
+    assert first["report_id"] != other["report_id"]
+    assert other["historical_changes"]["status"] == "FIRST_REPORT"
+    assert latest["historical_changes"]["status"] == "COMPARED"
+    assert latest["historical_changes"]["previous_report_id"] == first["report_id"]
+
+
+def test_upload_rolls_back_partial_snapshot_and_retries(
+    tmp_path, upload_session_factory, monkeypatch
+):
+    from app.db.models import Holding, Result, Transaction
+    from app.db.repositories.result import ResultRepository
+    from scripts.make_synthetic_cas import generate_dataset
+
+    _enable_persistent_uploads(monkeypatch, upload_session_factory, stub_reference=False)
+    content = next(p for p, _ in generate_dataset(tmp_path) if p.stem == "cas_demo").read_bytes()
+
+    def reject(*args, **kwargs):
+        raise RuntimeError("private database detail")
+
+    with TestClient(api.app) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(ResultRepository, "create", reject)
+            failure = _post(client, content=content)
+        assert failure.status_code == 500
+        assert "private database detail" not in failure.text
+        with upload_session_factory() as session:
+            job = session.scalars(select(Job)).one()
+            assert job.status == "FAILED"
+            assert job.error_code == "PERSISTENCE_FAILED"
+            for model in (Holding, Transaction, Result):
+                assert session.scalar(select(func.count(model.id))) == 0
+            report_id = str(job.report_id)
+        retry = _post(client, content=content)
+        assert retry.status_code == 200
+        assert retry.json()["report_id"] == report_id
+    with upload_session_factory() as session:
+        assert session.scalar(select(func.count(Report.id))) == 1
+        completed = session.scalars(select(Job)).one()
+        assert completed.attempts == 2
+        assert completed.status == "COMPLETED"
+        assert completed.error_code is None
+        assert completed.error_message is None

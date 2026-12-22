@@ -309,7 +309,6 @@ def match_funds(cas_data, reference_data=None, *, reference_index=None):
     fund_lookup = reference_index.funds_by_isin
     scheme_code_lookup = reference_index.funds_by_scheme_code
     reference_funds = list(fund_lookup.values())
-    empty_reference_data = not fund_lookup
     matched = []
     unmatched = []
 

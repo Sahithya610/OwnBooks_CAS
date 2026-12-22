@@ -8,7 +8,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.db.models import ArbitrageFund, Holding, Job, Report, Transaction
+from app.db.models import Holding, Job, Report, Transaction
 from app.db.persistence import PersistenceAdapter
 from app.db.repositories import (
     ArbitrageFundRepository,

@@ -26,6 +26,21 @@ jobs:
     env:
       CAS_SCHEDULER_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
+      POSTGRES_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_job_test
+      POSTGRES_MIGRATION_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_migration_test
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: ci_user
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: ownbooks_job_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ci_user -d ownbooks_job_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
 
     steps:
       - name: Checkout repository
@@ -45,8 +60,23 @@ jobs:
       - name: Check dependencies
         run: pip check
 
-      - name: Run Python tests
-        run: python -m pytest -v --tb=short
+      - name: Prepare isolated PostgreSQL databases
+        run: |
+          docker exec "${{ job.services.postgres.id }}" createdb -U ci_user ownbooks_migration_test
+          export DATABASE_URL="$POSTGRES_TEST_DATABASE_URL"
+          python -m alembic upgrade head
+          python -m alembic check
+
+      - name: Run Python tests and require PostgreSQL coverage
+        run: |
+          python -m pytest -v --tb=short --junitxml=results.xml
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = [case for case in ET.parse("results.xml").iter("testcase")
+                   if case.get("classname", "").endswith("test_job_postgres_integration")]
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("PostgreSQL integration tests missing or skipped")
+          PY
 
   docker:
     name: Docker Verification

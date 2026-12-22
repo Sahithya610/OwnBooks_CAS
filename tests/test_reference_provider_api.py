@@ -73,7 +73,7 @@ def test_app_settings_ignores_database_url_from_shared_dotenv(tmp_path, monkeypa
     configured = AppSettings(_env_file=dotenv_path)
 
     assert configured.ARBITRAGE_REFERENCE_SOURCE == "provider-a"
-    assert "DATABASE_URL" not in configured.model_fields
+    assert "DATABASE_URL" not in type(configured).model_fields
 
 
 def test_configured_source_constructs_provider_with_session_factory(monkeypatch):
@@ -88,9 +88,8 @@ def test_configured_source_constructs_provider_with_session_factory(monkeypatch)
     assert provider._session_factory is session_factory
 
 
-@pytest.mark.parametrize("route", ["/reports/upload", "/v2/reports/upload"])
-def test_upload_routes_pass_database_rows_lookup_and_source(
-    monkeypatch, route
+def test_upload_passes_database_rows_lookup_and_source(
+    monkeypatch
 ):
     provider = StubReferenceProvider()
     _override_provider(monkeypatch, provider)
@@ -104,7 +103,7 @@ def test_upload_routes_pass_database_rows_lookup_and_source(
 
     with TestClient(api.app) as client:
         response = client.post(
-            route,
+            "/reports/upload",
             files={"file": ("statement.pdf", b"%PDF-1.4\n", "application/pdf")},
         )
 
@@ -223,3 +222,38 @@ def test_readiness_reports_database_source_unavailable_without_leaking_error(
     assert response.status_code == 503
     assert response.json()["detail"]["checks"]["reference_data"] == "unavailable"
     assert "internal database details" not in response.text
+
+
+@pytest.mark.parametrize(("nav_date", "status"), [
+    ("2026-07-01", "DATE_MISMATCH"),
+    ("2026-01-31", "STALE_REFERENCE"),
+    ("2026-06-30", "DIFFERENCE_FOUND"),
+])
+def test_upload_maps_nav_observations_without_recommending_switches(
+    tmp_path, monkeypatch, nav_date, status
+):
+    from scripts.make_synthetic_cas import generate_dataset
+
+    pdf = next(path for path, _ in generate_dataset(tmp_path) if path.stem == "cas_demo")
+    provider = StubReferenceProvider([{"isin": "INF000CDF001", "nav": 10}])
+
+    def lookup(isin, statement_date, source=None):
+        assert statement_date.isoformat() == "2026-06-30"
+        assert source == provider.source
+        return {"isin": isin, "nav": 10, "nav_date": nav_date, "source": source}
+
+    monkeypatch.setattr(provider, "get_nav_on_or_before", lookup)
+    _override_provider(monkeypatch, provider)
+    with TestClient(api.app) as client:
+        response = client.post("/reports/upload", files={"file": (pdf.name, pdf.read_bytes())})
+    assert response.status_code == 200
+    data = response.json()
+    matched, unmatched = data["schemes"]
+    assert matched["match"]["status"] == "MATCHED"
+    assert matched["comparison"]["status"] == status
+    assert matched["comparison"]["reference_date"] == nav_date
+    assert matched["opportunity_analysis"]["enabled"] is False
+    assert unmatched["match"]["status"] == "UNMATCHED"
+    assert [row["isin"] for row in data["switch_analysis"]["candidates"]] == [unmatched["isin"]]
+    if status != "DIFFERENCE_FOUND":
+        assert data["warnings"][0]["code"] == status

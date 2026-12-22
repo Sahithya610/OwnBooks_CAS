@@ -12,9 +12,6 @@ from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
-from app.arbitrage.reference_errors import ReferenceNAVConflictError
-
-
 SessionFactory = Callable[[], Session]
 
 

@@ -49,7 +49,6 @@ def test_mixed_text_and_scanned_pages_are_rejected(tmp_path):
 
 
 def test_upload_endpoint_rejects_scanned_pdf_before_analysis(tmp_path, monkeypatch):
-    import app.main as api
     from app.services import cas_processor
 
     scanned_pdf = _generated_scanned_pdf(tmp_path)

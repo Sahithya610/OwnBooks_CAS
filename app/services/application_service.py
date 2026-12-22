@@ -18,7 +18,10 @@ import inspect
 import logging
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable
+
+from anyio import to_thread
 
 from app.arbitrage.reference_errors import ReferenceNAVConflictError
 from app.config import settings as _default_app_settings
@@ -73,6 +76,10 @@ class ApplicationUploadOutcome:
     detail: str | None = None
     error_code: str | None = None
     duration_seconds: float = 0.0
+    processing_id: str | None = None
+    report_id: str | None = None
+    processing_date: str | None = None
+    investor_ref: str | None = None
 
     @property
     def succeeded(self) -> bool:
@@ -229,13 +236,15 @@ class CASApplicationService:
                     started=started,
                 )
             else:
-                outcome = self._process_direct(
+                process = partial(
+                    self._process_direct,
                     pdf_path=pdf_path,
                     filename=filename,
                     password=password,
                     reference_provider=reference_provider,
                     started=started,
                 )
+                outcome = await to_thread.run_sync(process)
         except TrustedIdentityUnavailableError:
             outcome = self._failure(
                 503, _GENERIC_FAILURE_DETAIL, "identity_unavailable", started
@@ -293,7 +302,8 @@ class CASApplicationService:
             }
 
         try:
-            batch_result = self._batch_runner(
+            run_batch = partial(
+                self._batch_runner,
                 [{
                     "filename": filename,
                     "pdf_path": pdf_path,
@@ -303,10 +313,11 @@ class CASApplicationService:
                 job_store=job_store,
                 report_values_provider=report_values_provider,
             )
+            batch_result = await to_thread.run_sync(run_batch)
         except Exception as exc:
             raise PersistentProcessingUnavailableError from exc
 
-        return self._outcome_from_batch(batch_result, started=started)
+        return self._outcome_from_batch(batch_result, started=started, investor_ref=investor_ref)
 
     async def _resolve_investor_ref(self, request: Any) -> str:
         resolver = self._investor_ref_resolver
@@ -325,7 +336,7 @@ class CASApplicationService:
             raise TrustedIdentityUnavailableError from None
 
     def _outcome_from_batch(
-        self, batch_result: Any, *, started: float
+        self, batch_result: Any, *, started: float, investor_ref: str
     ) -> ApplicationUploadOutcome:
         rows = batch_result.get("results") if isinstance(batch_result, dict) else None
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
@@ -340,9 +351,14 @@ class CASApplicationService:
         if row.get("status") == "success":
             result = row.get("result")
             if isinstance(result, dict):
-                # Already redacted at persistence or duplicate-reuse boundary.
+                # Only the trusted resolver and job store supply response metadata.
+                job = row.get("job") or {}
                 return ApplicationUploadOutcome(
                     result=result,
+                    processing_id=job.get("job_id"),
+                    report_id=job.get("report_id"),
+                    processing_date=job.get("completed_at"),
+                    investor_ref=investor_ref,
                     duration_seconds=time.perf_counter() - started,
                 )
             return self._failure(
@@ -413,7 +429,12 @@ class CASApplicationService:
     def _load_reference_rows(provider: Any) -> list[dict[str, Any]]:
         """Load configured rows while keeping backend details out of results."""
         try:
-            return provider.get_reference_data()
+            rows = provider.get_reference_data()
+            # None tells the processor to load the sample CSV. A configured
+            # provider must explicitly return its own rows, even when empty.
+            if not isinstance(rows, (list, tuple)):
+                raise ReferenceDataError("Invalid reference data response")
+            return rows
         except ReferenceDataError:
             raise
         except Exception as exc:

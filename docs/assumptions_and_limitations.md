@@ -24,4 +24,4 @@ The pure detector in `app/changes/detector.py` compares two supplied report snap
 - An incomplete first report does not classify holdings as new.
 - A complete first report can classify uniquely identified holdings as new.
 
-Database snapshot retrieval and API response integration are not yet implemented. Until those integrations exist, callers must construct snapshots and provide the previous report and completeness decision themselves.
+Persistent uploads use `HistoricalComparisonService` to load the preceding completed snapshot for the authenticated account. Only explicit completeness flags establish completeness. Direct uploads have no database history.

@@ -1,20 +1,11 @@
-from sqlalchemy import text
+from sqlalchemy import func, select
+
+from app.db.models import ArbitrageFund, ConfigRule, Holding, Job, Report, Result, Transaction
 from app.db.session import engine
 
-tables = [
-    "reports",
-    "jobs",
-    "holdings",
-    "transactions",
-    "arbitrage_funds",
-    "results",
-    "config_rules"
-]
 
-with engine.connect() as conn:
-    for table in tables:
-        count = conn.execute(
-            text(f"SELECT COUNT(*) FROM {table}")
-        ).scalar()
-
-        print(f"{table}: {count} records")
+if __name__ == "__main__":
+    with engine.connect() as conn:
+        for model in (Report, Job, Holding, Transaction, ArbitrageFund, Result, ConfigRule):
+            count = conn.scalar(select(func.count()).select_from(model))
+            print(f"{model.__tablename__}: {count} records")

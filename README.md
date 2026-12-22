@@ -35,7 +35,7 @@ On macOS or Linux, activate with `source .venv/bin/activate` instead. Start the 
 uvicorn app.main:app --reload
 ```
 
-The upload flow does not currently use the database. The database layer requires `DATABASE_URL` when its session module is imported. For local database work, copy `.env.example` to `.env` and replace its placeholders with your local PostgreSQL connection details. Keep `.env` untracked and never place real credentials in source files or fixture expectations. Install the PostgreSQL driver with the requirements above, then apply the schema with:
+Direct uploads default to CSV. Database NAV lookup and durable uploads are separately configurable through `ARBITRAGE_REFERENCE_SOURCE` and `PERSISTENT_UPLOADS_ENABLED`. Persistent mode requires trusted account integration. The database layer requires `DATABASE_URL` when its session module is imported. For local database work, copy `.env.example` to `.env` and replace its placeholders with your local PostgreSQL connection details. Keep `.env` untracked and never place real credentials in source files or fixture expectations. Install the PostgreSQL driver with the requirements above, then apply the schema with:
 
 ```bash
 python -m alembic upgrade head
@@ -49,7 +49,7 @@ python -m alembic upgrade head
 
 - `GET /health` is a liveness check and returns `{"status":"alive"}` while the application process can serve requests.
 - `GET /ready` checks that the arbitrage reference data can be loaded and validated. It returns `{"status":"ready","checks":...}` when available, or HTTP 503 with sanitized dependency statuses when a required dependency is unavailable.
-- The readiness response includes scheduler status (`running`, `disabled`, or an unavailable state). An intentionally disabled scheduler does not make the service unready. The database is not checked because the current CAS request pipeline does not depend on database persistence.
+- The readiness response includes scheduler status (`running`, `disabled`, or an unavailable state). An intentionally disabled scheduler does not make the service unready. Readiness checks database reference access when selected. It does not verify durable job writes.
 
 Set `LOG_LEVEL` to a Python logging level such as `INFO`, `WARNING`, or `DEBUG`; the default is `INFO`. Application logs use structured JSON fields and omit CAS message text and investor or financial values.
 
@@ -71,7 +71,7 @@ curl -X POST http://127.0.0.1:8000/reports/upload \
   -F 'password=YOUR_PDF_PASSWORD'
 ```
 
-Omit the password field for unencrypted PDFs. Passwords are passed to the PDF reader and are not included in the JSON response. The response includes `cas_data`, validation `errors`, `is_valid`, `matching_result`, `transaction_analysis`, and `switch_analysis`. When validation fails, the three downstream result fields are `null`. PDF, password, and parse errors return HTTP 400 with a descriptive `detail`.
+Omit the password field for unencrypted PDFs. Passwords are passed to the PDF reader and are not included in the JSON response. The response uses schema 2.0. Read `schemes[].cas`, `match`, `comparison`, transaction and switch analyses, and structured errors and warnings. [API migration and response details](docs/API.md) cover the change from the raw dictionary. Use Swagger at `/docs` to upload a synthetic PDF.
 
 ### Fund matcher input and output
 
@@ -182,13 +182,12 @@ These results describe generated synthetic documents only; they do not establish
 
 - OCR is not available. Image-only and mixed scanned/text PDFs are rejected to avoid incomplete extraction.
 - Layout coverage is limited to the synthetic cases and currently implemented structural patterns. Unsupported or ambiguous layouts are rejected.
-- Fund matching uses the sample arbitrage CSV, which is not a production reference feed.
-- The API response is not validated against `CASResponseSchema`; the schema and upload response currently describe different shapes.
+- The default sample reference CSV is synthetic. A verified production data source must be configured separately.
 - Synthetic fixture values and the fixture password are test data only.
 
 ## Current implementation boundary
 
-The upload pipeline, reusable CAS processor, in-process batch processor, opt-in scheduler utility, matcher, transaction analysis, health checks, and synthetic fixture tests are present. The scheduler is not started or supplied with data providers by FastAPI startup. Batch jobs use process-local storage. Database models/migrations are not connected to the CAS pipeline. The output schema exists but its builder and upload integration are pending. Empty comparison, change detection, fund identification, and several other integration modules are scaffolds; see [architecture and integration status](docs/architecture.md) before depending on them.
+The single upload route validates schema 2.0 responses. Persistent jobs, report history and database NAV data are opt-in. Follow the [deployment guide](docs/DEPLOYMENT.md) for migrations, trusted identity and scheduler setup.
 
 Optional environment variables:
 

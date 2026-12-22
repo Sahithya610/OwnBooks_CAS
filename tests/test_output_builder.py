@@ -422,23 +422,23 @@ def test_actual_process_cas_pdf_result_converts_to_standard_response(tmp_path):
     assert response.model_dump(mode="json")["processing_id"] is None
 
 
-def test_v2_upload_returns_standard_response_and_legacy_route_remains_available(tmp_path):
+def test_only_canonical_upload_exposes_standard_response(tmp_path):
     generated = {pdf.stem: pdf for pdf, _ in generate_dataset(tmp_path)}
     pdf = generated["cas_demo"]
     with TestClient(app) as client:
-        v2 = client.post(
-            "/v2/reports/upload",
-            files={"file": (pdf.name, pdf.read_bytes(), "application/pdf")},
-        )
-        legacy = client.post(
+        response = client.post(
             "/reports/upload",
             files={"file": (pdf.name, pdf.read_bytes(), "application/pdf")},
         )
+        removed = client.post("/v2/reports/upload")
+        paths = client.get("/openapi.json").json()["paths"]
 
-    assert v2.status_code == 200, v2.text
-    assert v2.json()["schema_version"] == "2.0"
-    assert "cas_data" not in v2.json()
-    assert v2.json()["processing_id"] is None
-    assert v2.json().get("historical_changes") is None
-    assert legacy.status_code == 200, legacy.text
-    assert "cas_data" in legacy.json()
+    assert response.status_code == 200, response.text
+    assert response.json()["schema_version"] == "2.0"
+    assert "cas_data" not in response.json()
+    assert response.json()["processing_id"]
+    assert response.json()["historical_changes"] is None
+    assert removed.status_code == 404
+    assert "/v2/reports/upload" not in paths
+    schema = paths["/reports/upload"]["post"]["responses"]["200"]["content"]
+    assert schema["application/json"]["schema"]["$ref"].endswith("/CASResponseSchema")

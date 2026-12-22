@@ -327,6 +327,7 @@ def test_duplicate_batch_response_stays_redacted(monkeypatch):
     first = batch_processor.process_cas_batch([report], [], job_store=store)
     second = batch_processor.process_cas_batch([report], [], job_store=store)
 
+    assert first["results"][0]["duplicate"] is False
     assert second["results"][0]["duplicate"] is True
     serialized = json.dumps(second)
     for sensitive in (RAW_PAN, RAW_INVESTOR, RAW_FOLIO):
@@ -447,7 +448,7 @@ def _dataset(tmp_path):
     return {pdf.stem: (pdf, expected) for pdf, expected in generate_dataset(tmp_path)}
 
 
-def test_v1_upload_response_redacts_investor_identifiers(tmp_path):
+def test_upload_response_redacts_investor_identifiers(tmp_path):
     pdf_path, expected_path = _dataset(tmp_path)["cas_demo"]
     expected = json.loads(expected_path.read_text(encoding="utf-8"))
     raw_folios = [scheme["folio"] for scheme in expected["schemes"]]
@@ -460,13 +461,11 @@ def test_v1_upload_response_redacts_investor_identifiers(tmp_path):
 
     assert response.status_code == 200, response.text
     data = response.json()
-    # Legacy shape preserved: cas_data remains present for consumers.
-    assert "cas_data" in data
-    assert data["cas_data"]["investor_name"] is None
-    assert data["cas_data"]["pan"] is None
-    for scheme in data["cas_data"]["schemes"]:
-        assert scheme["folio"] is None
-        assert scheme["closing_units"] is not None
+    assert "cas_data" not in data
+    assert data["investor_ref"] is None
+    for scheme in data["schemes"]:
+        assert "folio" not in scheme
+        assert scheme["cas"]["closing_units"] is not None
     serialized = response.text
     assert RAW_PAN not in serialized
     assert "Avery Example" not in serialized
@@ -476,14 +475,14 @@ def test_v1_upload_response_redacts_investor_identifiers(tmp_path):
     assert data["is_complete"] is True
 
 
-def test_v2_upload_response_exposes_no_raw_identifiers(tmp_path):
-    pdf_path, expected_path = _dataset(tmp_path)["cas_demo"]
+def test_multiple_folios_expose_no_raw_identifiers(tmp_path):
+    pdf_path, expected_path = _dataset(tmp_path)["cas_multiple_folios"]
     expected = json.loads(expected_path.read_text(encoding="utf-8"))
     raw_folios = [scheme["folio"] for scheme in expected["schemes"]]
 
     with TestClient(api.app) as client:
         response = client.post(
-            "/v2/reports/upload",
+            "/reports/upload",
             files={"file": (pdf_path.name, pdf_path.read_bytes(), "application/pdf")},
         )
 

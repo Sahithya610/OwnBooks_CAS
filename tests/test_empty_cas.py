@@ -60,10 +60,10 @@ def test_upload_endpoint_accepts_empty_cas_and_returns_zero_totals(tmp_path):
 
     assert response.status_code == 200
     data = response.json()
-    assert data["cas_data"]["schemes"] == []
+    assert data["schemes"] == []
     assert data["is_valid"] is True
-    assert data["matching_result"]["total_schemes"] == 0
-    assert data["matching_result"]["matched_count"] == 0
+    assert len(data["schemes"]) == 0
+    assert sum(row["status"] == "MATCHED" for row in data["schemes"]) == 0
     assert data["transaction_analysis"]["scheme_summaries"] == []
     assert data["transaction_analysis"]["total_invested_amount"] == 0
     assert data["transaction_analysis"]["total_current_value"] == 0

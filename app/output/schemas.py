@@ -236,8 +236,8 @@ class SchemeSchema(BaseModel):
 class CASResponseSchema(BaseModel):
     """Standardized response for a completed CAS processing attempt.
 
-    IDs and investor references are nullable because the current processor
-    does not provide them. Callers may supply opaque values when available.
+    Persistent uploads carry durable job and report IDs and an opaque account
+    reference. Direct uploads have only a request-scoped processing ID.
     """
 
     model_config = ConfigDict(extra="forbid")

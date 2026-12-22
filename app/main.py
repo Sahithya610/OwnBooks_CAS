@@ -2,6 +2,8 @@
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from datetime import datetime, timezone
+from uuid import uuid4
 import os
 import tempfile
 import logging
@@ -264,18 +266,26 @@ def _sanitize_transport_http_exception(exc: HTTPException) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=safe_detail)
 
 
-async def _process_upload_request(
-    *,
+@app.post("/reports/upload", response_model=CASResponseSchema)
+async def upload_cas(
     request: Request,
-    file: UploadFile,
-    password: str | None,
-    reference_provider: DatabaseArbitrageReferenceProvider | None,
-    investor_ref_provider: TrustedInvestorRefProvider | None,
-    job_store_factory: DatabaseJobStoreFactory,
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
+        get_reference_provider
+    ),
+    investor_ref_provider: TrustedInvestorRefProvider | None = Depends(
+        get_trusted_investor_ref_provider
+    ),
+    job_store_factory: DatabaseJobStoreFactory = Depends(
+        get_database_job_store_factory
+    ),
 ):
-    """Shared transport flow: stream, delegate to the service, translate.
+    """Process one CAS PDF and return the validated schema 2.0 response.
 
-    Returns the privacy-safe v1 payload, or raises the mapped HTTPException.
+    Supply the optional password only for encrypted files. Persistent uploads
+    use the authenticated account and reuse completed jobs for duplicate inputs.
+    NAV differences are observations, not investment recommendations.
     """
     safe_filename = sanitize_pdf_filename(file.filename)
     if safe_filename is None:
@@ -336,56 +346,10 @@ async def _process_upload_request(
 
     if outcome is None or not outcome.succeeded:
         raise _http_exception_from_outcome(outcome)
-    return outcome.result
-
-
-@app.post("/reports/upload")
-async def upload_cas(
-    request: Request,
-    file: UploadFile = File(...),
-    password: str | None = Form(default=None),
-    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
-        get_reference_provider
-    ),
-    investor_ref_provider: TrustedInvestorRefProvider | None = Depends(
-        get_trusted_investor_ref_provider
-    ),
-    job_store_factory: DatabaseJobStoreFactory = Depends(
-        get_database_job_store_factory
-    ),
-):
-    return await _process_upload_request(
-        request=request,
-        file=file,
-        password=password,
-        reference_provider=reference_provider,
-        investor_ref_provider=investor_ref_provider,
-        job_store_factory=job_store_factory,
+    return build_cas_response(
+        outcome.result,
+        processing_id=outcome.processing_id or str(uuid4()),
+        report_id=outcome.report_id,
+        processing_date=outcome.processing_date or datetime.now(timezone.utc).isoformat(),
+        investor_ref=outcome.investor_ref,
     )
-
-
-@app.post("/v2/reports/upload", response_model=CASResponseSchema)
-async def upload_cas_standardized(
-    request: Request,
-    file: UploadFile = File(...),
-    password: str | None = Form(default=None),
-    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
-        get_reference_provider
-    ),
-    investor_ref_provider: TrustedInvestorRefProvider | None = Depends(
-        get_trusted_investor_ref_provider
-    ),
-    job_store_factory: DatabaseJobStoreFactory = Depends(
-        get_database_job_store_factory
-    ),
-):
-    """Return the standardized v2 envelope using the application service."""
-    processing_result = await _process_upload_request(
-        request=request,
-        file=file,
-        password=password,
-        reference_provider=reference_provider,
-        investor_ref_provider=investor_ref_provider,
-        job_store_factory=job_store_factory,
-    )
-    return build_cas_response(processing_result)

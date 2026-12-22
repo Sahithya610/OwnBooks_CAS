@@ -25,8 +25,8 @@ PERSISTENT_UPLOADS_ENABLED=false
 
 Behaviour:
 
-- `/reports/upload` and `/v2/reports/upload` process documents directly and
-  return responses immediately; nothing is persisted.
+- `POST /reports/upload` processes documents directly and
+  returns responses immediately; nothing is persisted.
 - `/ready` checks the CSV reference data and the scheduler.
 - Missing database configuration is harmless in this mode because nothing
   database-backed is initialised.
@@ -50,6 +50,68 @@ PERSISTENT_UPLOADS_ENABLED=true
 - `PERSISTENT_UPLOADS_ENABLED=true` switches uploads to durable job
   processing through `DatabaseJobStore`, including holdings/transaction
   persistence, hashed folio identity, and historical comparison.
+
+### Local and Docker database connections
+
+For a host process use the local server address and port. Inside the supplied
+Compose network use `db:5432`. The API container receives `DATABASE_URL` but
+the supplied Compose configuration does not forward the two opt-in settings.
+Pass them through a deployment override if required. Install the host identity
+integration before enabling persistence. Apply migrations to the intended
+database and run the release checks below. A healthy PostgreSQL container
+alone cannot verify identity, migrations or report writes.
+
+### Local synthetic uploads with Uvicorn
+
+For development only, use a migrated local PostgreSQL database, set
+`PERSISTENT_UPLOADS_ENABLED=true` in the ignored local `.env`, and run from
+the repository root. Check the database target before writing. A shell
+`DATABASE_URL` overrides the dotenv setting.
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic current
+.\.venv\Scripts\python.exe -m alembic heads
+.\.venv\Scripts\python.exe -m scripts.run_local_cas --synthetic-account A
+```
+
+Open http://127.0.0.1:8010/docs or run in a second PowerShell window:
+
+```powershell
+curl.exe -sS -F "file=@data/synthetic_cas/cas_demo.pdf" http://127.0.0.1:8010/reports/upload
+curl.exe -sS -F "file=@data/synthetic_cas/cas_opening_balance.pdf" http://127.0.0.1:8010/reports/upload
+```
+
+The launcher binds to loopback with proxy headers disabled and accepts
+unchanged synthetic fixture names and contents only. The operator selects
+`LOCAL-SYNTHETIC-A` or `LOCAL-SYNTHETIC-B` at startup. Stop with Ctrl+C and
+restart with `--synthetic-account B` to test isolation. Never expose this
+launcher through a reverse proxy or use it with real documents. It provides
+no user authentication. Starting `app.main:app` directly still requires a
+trusted identity integration for persistence. To restore direct processing,
+set the flag to false and restart the normal application.
+
+Use these read-only queries in the local development database. A successful
+retry clears `PERSISTENCE_FAILED`. Recovery diagnostics such as
+`STALE_JOB_RECOVERED` remain available. Use job status for the outcome.
+
+```sql
+SELECT current_database(), inet_server_port(), version_num FROM alembic_version;
+
+SELECT r.received_at, r.investor_ref, r.filename, r.id AS report_id,
+       j.id AS processing_id, j.status, j.attempts, j.error_code,
+       s.id AS result_id,
+       s.result_json #>> '{historical_changes,status}' AS history,
+       s.result_json #>> '{historical_changes,previous_report_id}' AS previous_report_id,
+       (SELECT count(*) FROM holdings h WHERE h.report_id = r.id) AS holdings,
+       (SELECT count(*) FROM transactions t
+        JOIN holdings h ON h.id = t.holding_id
+        WHERE h.report_id = r.id) AS transactions
+FROM reports r
+JOIN jobs j ON j.report_id = r.id
+LEFT JOIN results s ON s.job_id = j.id
+WHERE r.investor_ref IN ('LOCAL-SYNTHETIC-A', 'LOCAL-SYNTHETIC-B')
+ORDER BY r.received_at, r.id;
+```
 
 ### Controlled failure when database mode is requested without configuration
 
@@ -116,8 +178,9 @@ api.app.dependency_overrides[api.get_trusted_investor_ref_provider] = (
 
 ## 5. Privacy guarantees operators should expect
 
-- Upload responses (v1 and v2) redact raw PAN, investor names, and raw folio
-  numbers; keys remain present with `null` values for shape compatibility.
+- Upload responses omit raw PAN, investor names and folio values. Persistent
+  responses include the resolver-provided opaque account reference. Never
+  return an email address, a name or a credential from the resolver.
 - Persisted `Result.result_json` is redacted before storage; holdings store
   only a SHA-256 `folio_hash`, never raw folios.
 - `folio_hash`, financial fields, statement metadata, `is_complete`, and
@@ -235,7 +298,7 @@ or any document metadata.
 
 Stale `RUNNING` job claims (created when a worker is interrupted mid-processing) are recovered automatically by the persistent scheduler before each daily run. The recovery window is controlled by `stale_recovery_after` on the scheduler (default 12 hours).
 
-**HTTP upload path limitation:** the HTTP upload path (`/reports/upload`, `/v2/reports/upload`) does not run stale-job recovery automatically. If an application restart leaves a persistent upload job in the `RUNNING` state, re-submitting the same file will receive HTTP 409 until the next scheduled batch run fires recovery, or indefinitely if no scheduler is configured.
+**HTTP upload path limitation:** the HTTP upload path (`/reports/upload`) does not run stale-job recovery automatically. If an application restart leaves a persistent upload job in the `RUNNING` state, re-submitting the same file will receive HTTP 409 until the next scheduled batch run fires recovery, or indefinitely if no scheduler is configured.
 
 ### Manual recovery
 
@@ -273,7 +336,7 @@ before retrying. A database outage can prevent even the failure write.
    Set request limits, disable body capture and SQL parameter logging,
    restrict temporary storage, and agree on retention and deletion for
    statements, results, backups and logs. Treat hashes as sensitive.
-4. Check `/health` and `/ready`. Exercise both upload routes with the
+4. Check `/health` and `/ready`. Exercise `POST /reports/upload` twice with the
    same valid unencrypted synthetic statement and authenticated test account.
    Confirm one completed job, one report, redacted results and no residual
    PDF. Repeat with another account to verify isolation. Readiness alone
