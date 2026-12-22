@@ -16,6 +16,8 @@ def holding(
     folio="folio-hash-1",
     isin="INF000000001",
     units=Decimal("10"),
+    nav=None,
+    valuation=None,
     scheme_code=None,
     scheme_name="Example Fund",
 ):
@@ -26,6 +28,8 @@ def holding(
         scheme_code=scheme_code,
         scheme_name=scheme_name,
         closing_units=units,
+        closing_nav=nav,
+        valuation=valuation,
     )
 
 
@@ -44,14 +48,12 @@ def changes_by_type(result):
     return {change.change_type: change for change in result.changes}
 
 
-def test_first_report_classifies_unique_holdings_as_new():
+def test_first_report_is_explicit_without_fabricating_new_holdings():
     result = detect_historical_changes(report("current", [holding("h1")]), None)
 
     assert result.status == "FIRST_REPORT"
     assert result.previous_report_id is None
-    assert [change.change_type for change in result.changes] == ["NEW_HOLDING"]
-    assert result.changes[0].prior_units is None
-    assert result.changes[0].current_units == Decimal("10")
+    assert result.changes == ()
 
 
 def test_new_and_removed_holdings_are_reported_for_complete_snapshots():
@@ -83,7 +85,7 @@ def test_decimal_unit_comparison(current_units, expected):
     current = report("current", [holding("new", units=current_units)])
 
     result = detect_historical_changes(current, previous)
-    change = result.changes[0]
+    change = next(change for change in result.changes if change.change_type.startswith("UNITS_"))
 
     assert change.change_type == expected
     assert change.prior_units == Decimal("10.00")
@@ -95,12 +97,110 @@ def test_missing_units_remain_none_and_are_not_treated_as_zero():
     previous = report("previous", [holding("old", units=None)])
     current = report("current", [holding("new", units=Decimal("0"))])
 
-    change = detect_historical_changes(current, previous).changes[0]
+    change = next(
+        change
+        for change in detect_historical_changes(current, previous).changes
+        if change.change_type == "UNITS_UNAVAILABLE"
+    )
 
     assert change.change_type == "UNITS_UNAVAILABLE"
     assert change.prior_units is None
     assert change.current_units == Decimal("0")
     assert change.units_delta is None
+
+
+@pytest.mark.parametrize(
+    ("field", "prior_value", "current_value", "expected"),
+    [
+        ("nav", Decimal("10.25"), Decimal("11.00"), "NAV_INCREASED"),
+        ("nav", Decimal("10.25"), Decimal("9.50"), "NAV_DECREASED"),
+        ("nav", Decimal("10.25"), Decimal("10.250"), "NAV_UNCHANGED"),
+        (
+            "valuation", Decimal("100.00"), Decimal("120.00"),
+            "VALUATION_INCREASED",
+        ),
+        (
+            "valuation", Decimal("100.00"), Decimal("80.00"),
+            "VALUATION_DECREASED",
+        ),
+        (
+            "valuation", Decimal("100.00"), Decimal("100.000"),
+            "VALUATION_UNCHANGED",
+        ),
+    ],
+)
+def test_nav_and_valuation_are_compared_with_exact_decimal_values(
+    field, prior_value, current_value, expected
+):
+    previous = report("previous", [holding("old", **{field: prior_value})])
+    current = report("current", [holding("new", **{field: current_value})])
+
+    changes = detect_historical_changes(current, previous).changes
+    change = next(item for item in changes if item.change_type == expected)
+
+    assert getattr(change, f"prior_{field}") == prior_value
+    assert getattr(change, f"current_{field}") == current_value
+    assert getattr(change, f"{field}_delta") == current_value - prior_value
+    assert str(prior_value) in change.detail
+    if expected.endswith("UNCHANGED"):
+        assert prior_value == current_value
+    else:
+        assert str(current_value) in change.detail
+
+
+@pytest.mark.parametrize(
+    ("field", "unavailable_type"),
+    [("nav", "NAV_UNAVAILABLE"), ("valuation", "VALUATION_UNAVAILABLE")],
+)
+@pytest.mark.parametrize("missing_side", ["previous", "current"])
+def test_missing_nav_and_valuation_remain_unavailable_not_zero(
+    field, unavailable_type, missing_side
+):
+    previous_value = None if missing_side == "previous" else Decimal("25.00")
+    current_value = None if missing_side == "current" else Decimal("30.00")
+    previous = report("previous", [holding("old", **{field: previous_value})])
+    current = report("current", [holding("new", **{field: current_value})])
+
+    change = next(
+        item
+        for item in detect_historical_changes(current, previous).changes
+        if item.change_type == unavailable_type
+    )
+
+    assert getattr(change, f"prior_{field}") == previous_value
+    assert getattr(change, f"current_{field}") == current_value
+    assert getattr(change, f"{field}_delta") is None
+
+
+def test_multiple_holdings_report_independent_metric_changes():
+    previous = report("previous", [
+        holding("prior-a", folio="folio-a", nav=Decimal("10"), valuation=Decimal("100")),
+        holding("prior-b", folio="folio-b", nav=Decimal("20"), valuation=Decimal("200")),
+    ])
+    current = report("current", [
+        holding("current-a", folio="folio-a", nav=Decimal("11"), valuation=Decimal("90")),
+        holding("current-b", folio="folio-b", nav=Decimal("18"), valuation=Decimal("200")),
+    ])
+
+    changes = detect_historical_changes(current, previous).changes
+
+    assert {change.change_type for change in changes} == {
+        "UNITS_UNCHANGED",
+        "NAV_INCREASED",
+        "NAV_DECREASED",
+        "VALUATION_DECREASED",
+        "VALUATION_UNCHANGED",
+    }
+    assert {
+        (change.folio_hash, change.change_type)
+        for change in changes
+        if change.change_type != "UNITS_UNCHANGED"
+    } == {
+        ("folio-a", "NAV_INCREASED"),
+        ("folio-a", "VALUATION_DECREASED"),
+        ("folio-b", "NAV_DECREASED"),
+        ("folio-b", "VALUATION_UNCHANGED"),
+    }
 
 
 def test_different_investors_are_rejected():
@@ -114,8 +214,11 @@ def test_isin_case_and_whitespace_are_normalized_for_matching():
 
     result = detect_historical_changes(current, previous)
 
-    assert len(result.changes) == 1
-    assert result.changes[0].change_type == "UNITS_UNCHANGED"
+    assert {change.change_type for change in result.changes} == {
+        "UNITS_UNCHANGED",
+        "NAV_UNAVAILABLE",
+        "VALUATION_UNAVAILABLE",
+    }
 
 
 def test_different_isins_under_same_folio_are_distinct_holdings():
@@ -191,7 +294,11 @@ def test_incomplete_current_compares_unique_matches_but_not_unmatched_rows():
     result = detect_historical_changes(current, previous)
 
     assert result.status == "INCOMPLETE"
-    assert [change.change_type for change in result.changes] == ["UNITS_UNCHANGED"]
+    assert {change.change_type for change in result.changes} == {
+        "UNITS_UNCHANGED",
+        "NAV_UNAVAILABLE",
+        "VALUATION_UNAVAILABLE",
+    }
     assert any("unmatched holdings were not classified" in warning for warning in result.warnings)
 
 

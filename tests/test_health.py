@@ -21,6 +21,7 @@ def test_ready_reports_available_reference_data_and_disabled_scheduler(
     monkeypatch,
 ):
     monkeypatch.setenv("CAS_SCHEDULER_ENABLED", "false")
+    monkeypatch.setattr(api.settings, "ARBITRAGE_REFERENCE_SOURCE", None)
     monkeypatch.setattr(api, "load_default_reference_data", lambda: [{"isin": "X", "nav": 1}])
     monkeypatch.setattr(api, "build_reference_match_index", lambda records: {})
 
@@ -38,6 +39,7 @@ def test_ready_returns_503_when_required_reference_data_is_unavailable(
     monkeypatch,
 ):
     monkeypatch.setenv("CAS_SCHEDULER_ENABLED", "false")
+    monkeypatch.setattr(api.settings, "ARBITRAGE_REFERENCE_SOURCE", None)
 
     def reference_data_unavailable():
         raise RuntimeError("private path and credentials must not leak")
@@ -59,6 +61,7 @@ def test_ready_returns_503_when_required_reference_data_is_unavailable(
 
 
 def test_ready_fails_if_configured_scheduler_is_not_running(monkeypatch):
+    monkeypatch.setattr(api.settings, "ARBITRAGE_REFERENCE_SOURCE", None)
     class StoppedScheduler:
         config = SchedulerConfig(enabled=True, daily_time="04:00", timezone="UTC")
         running = False

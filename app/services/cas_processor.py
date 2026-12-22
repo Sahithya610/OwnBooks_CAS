@@ -11,7 +11,10 @@ from app.comparison.comparator import (
     compare_fund_nav,
 )
 from app.arbitrage.reference_errors import ReferenceNAVConflictError
-from app.extraction.cas_parser import parse_cas_text
+from app.extraction.cas_parser import (
+    parse_cas_text,
+    statement_completeness_evidence,
+)
 from app.extraction.cas_validator import validate_cas
 from app.extraction.pdf_reader import extract_text_from_pdf
 from app.services.fund_matcher import (
@@ -62,6 +65,28 @@ def _observation_date(value: Any) -> date | None:
         except ValueError:
             return None
     return None
+
+
+def _sync_reference_fund_observation(
+    reference_fund: dict[str, Any],
+    observation: Any,
+    reference_source: str | None,
+) -> None:
+    """Keep output reference metadata aligned with the compared observation."""
+    if observation is None:
+        reference_fund.update({"nav": None, "nav_date": None, "source": None})
+        return
+
+    selected_nav = _decimal_or_none(_observation_value(observation, "nav"))
+    selected_date = _observation_date(_observation_value(observation, "nav_date"))
+    selected_source = _observation_value(observation, "source")
+    if not isinstance(selected_source, str) or not selected_source.strip():
+        selected_source = reference_source
+    reference_fund.update({
+        "nav": selected_nav,
+        "nav_date": selected_date.isoformat() if selected_date else None,
+        "source": selected_source,
+    })
 
 
 def _decimal_or_none(value: Any) -> Decimal | None:
@@ -121,6 +146,9 @@ def _compare_matched_scheme(
                     normalized_isin, cas_date, reference_source
                 )
             except ReferenceNAVConflictError:
+                _sync_reference_fund_observation(
+                    reference_fund, None, reference_source
+                )
                 result = compare_fund_nav(
                     cas_nav, None, cas_date, None, comparison_policy,
                     source_conflict=True,
@@ -132,6 +160,9 @@ def _compare_matched_scheme(
                 }
                 matched_row["nav_comparison_result"] = _comparison_payload(result)
                 return
+            _sync_reference_fund_observation(
+                reference_fund, observation, reference_source
+            )
 
     if cas_date is None:
         result = NAVComparisonResult(
@@ -193,6 +224,8 @@ def process_cas_pdf(
 
     cas_data = parse_cas_text(text)
     errors = validate_cas(cas_data)
+    completeness_evidence = statement_completeness_evidence(text, cas_data)
+    is_complete = False if errors else completeness_evidence
 
     if errors:
         matching_result = None
@@ -233,6 +266,7 @@ def process_cas_pdf(
         "cas_data": cas_data,
         "errors": errors,
         "is_valid": len(errors) == 0,
+        "is_complete": is_complete,
         "matching_result": matching_result,
         "transaction_analysis": transaction_analysis,
         "switch_analysis": switch_analysis,

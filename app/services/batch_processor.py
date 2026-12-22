@@ -8,8 +8,11 @@ import logging
 import secrets
 import tempfile
 import time
+from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
+from typing import Any, Callable, Protocol
 
 from app.extraction.pdf_reader import (
     PDFPasswordIncorrectError,
@@ -29,6 +32,7 @@ from app.services.fund_matcher import (
     load_default_reference_data,
 )
 from app.services.job_store import DATABASE_JOB_STATUS, InMemoryJobStore
+from app.privacy import redact_result_for_response
 from app.upload_security import (
     PDFUploadTooLargeError,
     get_max_pdf_upload_size_bytes,
@@ -40,6 +44,18 @@ DEFAULT_JOB_STORE = InMemoryJobStore()
 DEFAULT_PROCESSING_CONFIG = {"pipeline_version": 1}
 _PASSWORD_FINGERPRINT_KEY = secrets.token_bytes(32)
 logger = logging.getLogger(__name__)
+
+
+class DatabaseReferenceProvider(Protocol):
+    """Database reference interface consumed by the batch processor."""
+
+    source: str
+
+    def get_reference_data(self) -> list[dict[str, Any]]: ...
+
+    def get_nav_on_or_before(
+        self, isin: str, statement_date: date, source: str | None = None
+    ) -> dict[str, Any] | None: ...
 
 
 def _json_default(value):
@@ -127,7 +143,12 @@ def _input_file_hash(report):
 
 
 def _make_idempotency_key(
-    file_hash, reference_fingerprint, config_fingerprint, password=None
+    file_hash,
+    reference_fingerprint,
+    config_fingerprint,
+    password=None,
+    *,
+    investor_ref=None,
 ):
     # Use a process-local keyed fingerprint so neither the raw password nor a
     # reusable offline password hash is stored in the job key.
@@ -146,6 +167,11 @@ def _make_idempotency_key(
             "reference_sha256": reference_fingerprint,
             "processing_config_sha256": config_fingerprint,
             "password_fingerprint": password_fingerprint,
+            **(
+                {"investor_ref": investor_ref}
+                if investor_ref is not None
+                else {}
+            ),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -167,10 +193,14 @@ def _processing_config_fingerprint(processing_config):
 
 
 def _public_job(job):
+    database_status = DATABASE_JOB_STATUS.get(
+        job["status"], job.get("database_status", job["status"])
+    )
     return {
         key: job.get(key)
         for key in (
             "job_id",
+            "report_id",
             "status",
             "attempts",
             "created_at",
@@ -179,7 +209,7 @@ def _public_job(job):
             "duration_seconds",
             "processing_counts",
         )
-    } | {"database_status": DATABASE_JOB_STATUS[job["status"]]}
+    } | {"database_status": database_status}
 
 
 def _processing_counts(result):
@@ -239,36 +269,130 @@ def _report_input(report):
     return filename, pdf_path, pdf_bytes, password
 
 
-def _error_details(exc):
-    if isinstance(exc, PDFUploadTooLargeError):
-        return "upload_too_large", "PDF exceeds the configured size limit"
-    if isinstance(exc, ReferenceDataError):
-        return "reference_data_error", "Arbitrage reference data is unavailable or invalid"
-    if isinstance(exc, PDFPasswordRequiredError):
-        return "pdf_error", "This PDF requires a password"
-    if isinstance(exc, PDFPasswordIncorrectError):
-        return "pdf_error", "The PDF password is incorrect"
-    if isinstance(exc, PDFOCRRequiredError):
-        return "ocr_required", "Scanned PDF content cannot be processed; OCR is required"
-    if isinstance(exc, PDFReadError):
-        return "pdf_error", "The PDF is corrupted or cannot be read"
-    if isinstance(exc, EmptyPDFTextError):
-        return "empty_pdf", "No readable CAS text was found in the PDF"
-    if isinstance(exc, InvalidCASDataError):
-        return "invalid_cas", "CAS data is invalid for financial analysis"
-    if isinstance(exc, FundMatchingExecutionError):
-        return "matching_error", "Fund matching could not be completed"
-    if isinstance(exc, ValueError):
-        return "invalid_report", "CAS report input is invalid or unsupported"
-    return "processing_error", "CAS report processing failed"
+@dataclass(frozen=True)
+class ReportExceptionClassification:
+    """Authoritative classification of one report-processing exception.
+
+    ``code``/``message`` drive internal batch failure rows; ``direct_http_*``
+    are the public status and detail for direct (nonpersistent) HTTP
+    processing; ``batch_http_status`` overrides the status when the same
+    code is surfaced as a persistent batch-row failure.
+    """
+
+    code: str
+    message: str
+    direct_http_status: int | None = None
+    direct_http_detail: str | None = None
+    batch_http_status: int | None = None
+    exception_types: tuple[type, ...] = ()
+
+
+_EXCEPTION_CLASSIFICATIONS: tuple[ReportExceptionClassification, ...] = (
+    ReportExceptionClassification(
+        "upload_too_large", "PDF exceeds the configured size limit",
+        413, "Uploaded PDF exceeds the maximum allowed size",
+        exception_types=(PDFUploadTooLargeError,),
+    ),
+    ReportExceptionClassification(
+        "reference_data_error", "Arbitrage reference data is unavailable or invalid",
+        503, "Fund reference data is unavailable or invalid",
+        exception_types=(ReferenceDataError,),
+    ),
+    ReportExceptionClassification(
+        "pdf_error", "This PDF requires a password",
+        400, "This PDF is password-protected; provide its password",
+        exception_types=(PDFPasswordRequiredError,),
+    ),
+    ReportExceptionClassification(
+        "pdf_error", "The PDF password is incorrect",
+        400, "The PDF password is incorrect",
+        exception_types=(PDFPasswordIncorrectError,),
+    ),
+    ReportExceptionClassification(
+        "ocr_required", "Scanned PDF content cannot be processed; OCR is required",
+        400, "Scanned PDF content cannot be processed; OCR is required",
+        exception_types=(PDFOCRRequiredError,),
+    ),
+    ReportExceptionClassification(
+        "pdf_error", "The PDF is corrupted or cannot be read",
+        400, "The PDF is corrupted or cannot be read",
+        exception_types=(PDFReadError,),
+    ),
+    ReportExceptionClassification(
+        "empty_pdf", "No readable CAS text was found in the PDF",
+        400, "Could not extract text from PDF",
+        batch_http_status=422,
+        exception_types=(EmptyPDFTextError,),
+    ),
+    ReportExceptionClassification(
+        "invalid_cas", "CAS data is invalid for financial analysis",
+        422, "CAS data is invalid for fund matching",
+        exception_types=(InvalidCASDataError,),
+    ),
+    ReportExceptionClassification(
+        "matching_error", "Fund matching could not be completed",
+        500, "Fund matching could not be completed",
+        exception_types=(FundMatchingExecutionError,),
+    ),
+    ReportExceptionClassification(
+        "invalid_report", "CAS report input is invalid or unsupported",
+        400, "CAS document is invalid or unsupported",
+        exception_types=(ValueError,),
+    ),
+    ReportExceptionClassification(
+        "processing_error", "CAS report processing failed",
+        500, "CAS processing could not be completed",
+    ),
+)
+
+_DEFAULT_EXCEPTION_CLASSIFICATION = _EXCEPTION_CLASSIFICATIONS[-1]
+
+
+def classify_report_exception(exc) -> ReportExceptionClassification:
+    """Classify one processing exception into the shared outcome record.
+
+    Order matters: reference-data and CAS-specific ``ValueError`` subclasses
+    precede the generic ``ValueError`` row; the final row is the catch-all.
+    """
+    for row in _EXCEPTION_CLASSIFICATIONS[:-1]:
+        if row.exception_types and isinstance(exc, row.exception_types):
+            return row
+    return _DEFAULT_EXCEPTION_CLASSIFICATION
+
+
+def http_failure_for_code(code) -> tuple[int, str] | None:
+    """Return the (status, representative public detail) for a failure code.
+
+    Persistent batch rows reuse the same statuses as direct processing unless
+    a classification declares a batch-specific status (for example the
+    ``empty_pdf`` code surfaces as 422 on the persistent path). The returned
+    detail is representative of the code; persistent-path responses publish a
+    sanitized generic detail instead.
+    """
+    if not isinstance(code, str) or not code.strip():
+        return None
+    for row in _EXCEPTION_CLASSIFICATIONS:
+        if row.code == code:
+            status = row.batch_http_status or row.direct_http_status
+            detail = row.direct_http_detail or (
+                _DEFAULT_EXCEPTION_CLASSIFICATION.direct_http_detail
+            )
+            return status, detail
+    return None
+
+
+# Backwards-compatible internal alias for the shared classifier.
+_error_details = classify_report_exception
 
 
 def process_cas_batch(
     reports,
     reference_data=None,
     *,
+    database_reference_provider: DatabaseReferenceProvider | None = None,
     job_store=None,
     processing_config=None,
+    report_values_provider: Callable[[dict[str, Any], str], dict[str, Any]] | None = None,
 ):
     """Process ordered report inputs and return JSON-safe results and totals.
 
@@ -277,16 +401,53 @@ def process_cas_batch(
     optional ``password`` is passed only to PDF extraction. The caller owns path
     inputs; byte inputs are written to temporary files that this function removes.
 
-    ``None`` reference data uses the matcher's sample CSV. Supplied records,
+    ``None`` reference data uses the matcher's sample CSV unless a database
+    reference provider is supplied. Database provider errors are reported as
+    reference-data failures and never trigger CSV fallback. Supplied records,
     including an explicitly empty list, are validated and indexed once for the
     entire nonempty batch. Jobs are tracked in a process-local store by default;
-    callers may inject a persistent implementation of ``JobStorage``.
+    callers may inject a persistent implementation of ``JobStorage``. When a
+    persistent store needs report data for a new job, ``report_values_provider``
+    receives the input report and its computed file hash and returns the
+    ReportRepository fields, including an application-supplied opaque
+    ``investor_ref``. This function does not derive investor identity. The
+    supplied investor reference is part of persistent request identity; its
+    production source remains an application/management decision.
     """
     if not isinstance(reports, (list, tuple)):
         raise ValueError("Reports must be a list or tuple")
 
     if job_store is None:
+        # Persistent-style library usage (report metadata for durable jobs)
+        # must never silently land on the process-local in-memory store.
+        if report_values_provider is not None:
+            raise ValueError(
+                "Persistent report metadata requires an explicit job_store; "
+                "the process-local in-memory store is not durable"
+            )
+        logger.info(
+            "CAS batch is using process-local in-memory job tracking",
+            extra={"event": "cas_batch_in_memory_job_store"},
+        )
         job_store = DEFAULT_JOB_STORE
+    if database_reference_provider is not None:
+        if reference_data is not None:
+            raise ValueError(
+                "Supply database_reference_provider or reference_data, not both"
+            )
+        if not callable(getattr(database_reference_provider, "get_reference_data", None)):
+            raise TypeError("database_reference_provider must provide get_reference_data")
+        if not callable(
+            getattr(database_reference_provider, "get_nav_on_or_before", None)
+        ):
+            raise TypeError(
+                "database_reference_provider must provide get_nav_on_or_before"
+            )
+        provider_source = getattr(database_reference_provider, "source", None)
+        if not isinstance(provider_source, str) or not provider_source.strip():
+            raise ValueError("database_reference_provider must have a reference source")
+    if report_values_provider is not None and not callable(report_values_provider):
+        raise TypeError("report_values_provider must be callable")
     processing_config = (
         dict(DEFAULT_PROCESSING_CONFIG)
         if processing_config is None
@@ -306,7 +467,12 @@ def process_cas_batch(
 
     reference_index = None
     reference_error = None
-    if reference_data is None and reports:
+    if database_reference_provider is not None and reports:
+        try:
+            reference_data = database_reference_provider.get_reference_data()
+        except Exception as exc:
+            reference_error = exc
+    elif reference_data is None and reports:
         try:
             reference_data = load_default_reference_data()
         except Exception as exc:
@@ -335,14 +501,40 @@ def process_cas_batch(
             "matched_holdings": 0,
             "unmatched_holdings": 0,
         }
-        idempotency_key = _make_idempotency_key(
-            _input_file_hash(report),
-            reference_fingerprint,
-            config_fingerprint,
-            report.get("password") if isinstance(report, dict) else None,
-        )
+        file_hash = _input_file_hash(report)
         try:
-            job, disposition = job_store.claim(idempotency_key)
+            report_values = None
+            if report_values_provider is not None:
+                report_values = report_values_provider(report, file_hash)
+                if not isinstance(report_values, dict):
+                    raise TypeError("report_values_provider must return a dictionary")
+                if report_values.get("file_hash") != file_hash:
+                    raise ValueError(
+                        "report_values_provider file_hash must match the input PDF"
+                    )
+                investor_ref = report_values.get("investor_ref")
+                if not isinstance(investor_ref, str) or not investor_ref.strip():
+                    raise ValueError(
+                        "report_values_provider must supply a nonempty investor_ref"
+                    )
+            else:
+                investor_ref = None
+            idempotency_key = _make_idempotency_key(
+                file_hash,
+                reference_fingerprint,
+                config_fingerprint,
+                report.get("password") if isinstance(report, dict) else None,
+                investor_ref=investor_ref,
+            )
+            if report_values_provider is None:
+                # Preserve compatibility with existing custom/in-memory stores
+                # implementing the original one-argument claim contract.
+                job, disposition = job_store.claim(idempotency_key)
+            else:
+                job, disposition = job_store.claim(
+                    idempotency_key,
+                    report_values=report_values,
+                )
         except Exception:
             failed += 1
             code, message = "job_store_error", "Job tracking is unavailable"
@@ -371,7 +563,7 @@ def process_cas_batch(
                 "filename": filename,
                 "status": "success",
                 "duplicate": True,
-                "result": cached_result,
+                "result": redact_result_for_response(cached_result),
                 "job": _public_job(job),
                 "error": None,
             })
@@ -395,6 +587,44 @@ def process_cas_batch(
                 },
             })
             continue
+        if disposition == "not_claimable":
+            failed += 1
+            logger.error(
+                "CAS job exists but cannot be claimed",
+                extra={"event": "cas_job_not_claimable", "job_id": job.get("job_id")},
+            )
+            results.append({
+                "index": index,
+                "filename": filename,
+                "status": "failed",
+                "duplicate": True,
+                "result": redact_result_for_response(job.get("result")),
+                "job": _public_job(job),
+                "error": {
+                    "code": "job_not_claimable",
+                    "message": "The existing job cannot be retried under its current result policy",
+                },
+            })
+            continue
+        if disposition != "claimed":
+            failed += 1
+            logger.error(
+                "Job store returned an unsupported claim disposition",
+                extra={"event": "cas_job_claim_rejected", "disposition": str(disposition)},
+            )
+            results.append({
+                "index": index,
+                "filename": filename,
+                "status": "failed",
+                "duplicate": False,
+                "result": None,
+                "job": _public_job(job) if isinstance(job, dict) else None,
+                "error": {
+                    "code": "job_claim_rejected",
+                    "message": "Job tracking did not grant a processing claim",
+                },
+            })
+            continue
 
         try:
             job = job_store.mark_running(job["job_id"])
@@ -414,11 +644,21 @@ def process_cas_batch(
             else:
                 source_path = pdf_path
 
+            processor_options = {
+                "password": password,
+                "reference_index": reference_index,
+            }
+            if database_reference_provider is not None:
+                processor_options.update({
+                    "reference_nav_lookup": (
+                        database_reference_provider.get_nav_on_or_before
+                    ),
+                    "reference_source": database_reference_provider.source.strip(),
+                })
             result = process_cas_pdf(
                 source_path,
                 filename=filename,
-                password=password,
-                reference_index=reference_index,
+                **processor_options,
             )
             counts = _processing_counts(result)
             holdings_processed += counts["holdings_processed"]
@@ -429,6 +669,17 @@ def process_cas_batch(
                 job = job_store.complete(
                     job["job_id"], result, counts, duration
                 )
+                persisted_result = job.get("result") if isinstance(job, dict) else None
+                historical_changes = (
+                    persisted_result.get("historical_changes")
+                    if isinstance(persisted_result, dict)
+                    else None
+                )
+                if isinstance(historical_changes, dict):
+                    # Propagate only the public historical section. Keep the
+                    # batch processing result shape and avoid copying persisted
+                    # Result fields that may contain raw CAS identifiers.
+                    result["historical_changes"] = historical_changes
                 logger.info(
                     "CAS report job completed",
                     extra={
@@ -441,7 +692,10 @@ def process_cas_batch(
             else:
                 failed += 1
                 job = job_store.fail(
-                    job["job_id"], counts, duration, result=result
+                    job["job_id"],
+                    counts,
+                    duration,
+                    result=result,
                 )
                 logger.error(
                     "CAS report job failed validation",
@@ -458,7 +712,7 @@ def process_cas_batch(
                 "filename": filename,
                 "status": "success" if is_success else "failed",
                 "duplicate": False,
-                "result": result,
+                "result": redact_result_for_response(result),
                 "job": _public_job(job),
                 "error": None if is_success else {
                     "code": "invalid_cas",
@@ -467,7 +721,8 @@ def process_cas_batch(
             })
         except Exception as exc:
             failed += 1
-            code, message = _error_details(exc)
+            classification = classify_report_exception(exc)
+            code, message = classification.code, classification.message
             duration = time.perf_counter() - job_started
             try:
                 job = job_store.fail(

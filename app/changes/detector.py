@@ -16,6 +16,14 @@ ChangeType = Literal[
     "UNITS_DECREASED",
     "UNITS_UNCHANGED",
     "UNITS_UNAVAILABLE",
+    "NAV_INCREASED",
+    "NAV_DECREASED",
+    "NAV_UNCHANGED",
+    "NAV_UNAVAILABLE",
+    "VALUATION_INCREASED",
+    "VALUATION_DECREASED",
+    "VALUATION_UNCHANGED",
+    "VALUATION_UNAVAILABLE",
     "AMBIGUOUS_MATCH",
 ]
 
@@ -55,7 +63,7 @@ class ReportSnapshot:
 
 @dataclass(frozen=True)
 class HoldingChange:
-    """One holding comparison, retaining both unit observations and IDs."""
+    """One holding metric comparison with both snapshot observations."""
 
     change_type: ChangeType
     prior_holding_id: UUID | str | None
@@ -67,6 +75,12 @@ class HoldingChange:
     current_units: Decimal | None
     units_delta: Decimal | None
     detail: str
+    prior_nav: Decimal | None = None
+    current_nav: Decimal | None = None
+    nav_delta: Decimal | None = None
+    prior_valuation: Decimal | None = None
+    current_valuation: Decimal | None = None
+    valuation_delta: Decimal | None = None
     prior_holding_ids: tuple[UUID | str, ...] = ()
     current_holding_ids: tuple[UUID | str, ...] = ()
 
@@ -121,12 +135,6 @@ def detect_historical_changes(
 
         current_groups = _group_holdings(current.holdings)
         changes = _ambiguities(current_groups, {})
-        for key, rows in current_groups.items():
-            if key is not None and len(rows) == 1:
-                holding = rows[0]
-                changes.append(_change(
-                    "NEW_HOLDING", current=holding, detail="Holding appears in the first report.",
-                ))
         return _result("FIRST_REPORT", current, None, changes,
                        _identity_warnings(current.holdings, (), "current"))
 
@@ -144,7 +152,7 @@ def detect_historical_changes(
         if len(current_rows) > 1 or len(previous_rows) > 1:
             continue
         if len(current_rows) == 1 and len(previous_rows) == 1:
-            changes.append(_compare_units(previous_rows[0], current_rows[0]))
+            changes.extend(_compare_holding(previous_rows[0], current_rows[0]))
         elif len(current_rows) == 1 and current.is_complete and previous.is_complete:
             changes.append(_change(
                 "NEW_HOLDING", current=current_rows[0],
@@ -247,33 +255,62 @@ def _identity_warnings(current, previous, scope):
     return warnings
 
 
-def _compare_units(prior: HoldingSnapshot, current: HoldingSnapshot) -> HoldingChange:
-    prior_units = prior.closing_units
-    current_units = current.closing_units
-    delta = None if prior_units is None or current_units is None else current_units - prior_units
-    if delta is None:
-        kind: ChangeType = "UNITS_UNAVAILABLE"
-        detail = "Units are missing from at least one snapshot."
-    elif delta > 0:
-        kind, detail = "UNITS_INCREASED", "Closing units increased."
-    elif delta < 0:
-        kind, detail = "UNITS_DECREASED", "Closing units decreased."
-    else:
-        kind, detail = "UNITS_UNCHANGED", "Closing units are unchanged."
-    return HoldingChange(
-        change_type=kind,
-        prior_holding_id=prior.holding_id,
-        current_holding_id=current.holding_id,
-        folio_hash=_key(current)[0],
-        isin=_key(current)[1],
-        scheme_name=current.scheme_name,
-        prior_units=prior_units,
-        current_units=current_units,
-        units_delta=delta,
-        detail=detail,
-        prior_holding_ids=(prior.holding_id,),
-        current_holding_ids=(current.holding_id,),
-    )
+def _compare_holding(
+    prior: HoldingSnapshot, current: HoldingSnapshot
+) -> list[HoldingChange]:
+    key = _key(current)
+    observations = {
+        "units": (prior.closing_units, current.closing_units),
+        "nav": (prior.closing_nav, current.closing_nav),
+        "valuation": (prior.valuation, current.valuation),
+    }
+    deltas = {
+        name: None if before is None or after is None else after - before
+        for name, (before, after) in observations.items()
+    }
+    changes = []
+    labels = {"units": "Closing units", "nav": "NAV", "valuation": "Valuation"}
+    for metric in ("units", "nav", "valuation"):
+        before, after = observations[metric]
+        delta = deltas[metric]
+        prefix = metric.upper()
+        label = labels[metric]
+        if delta is None:
+            kind = f"{prefix}_UNAVAILABLE"
+            detail = (
+                f"{label} is unavailable; previous={before}, current={after}."
+            )
+        elif delta > 0:
+            kind = f"{prefix}_INCREASED"
+            detail = f"{label} increased from {before} to {after}."
+        elif delta < 0:
+            kind = f"{prefix}_DECREASED"
+            detail = f"{label} decreased from {before} to {after}."
+        else:
+            kind = f"{prefix}_UNCHANGED"
+            detail = f"{label} is unchanged at {before}."
+
+        changes.append(HoldingChange(
+            change_type=kind,
+            prior_holding_id=prior.holding_id,
+            current_holding_id=current.holding_id,
+            folio_hash=key[0],
+            isin=key[1],
+            scheme_name=current.scheme_name,
+            prior_units=observations["units"][0],
+            current_units=observations["units"][1],
+            units_delta=deltas["units"],
+            detail=detail,
+            prior_nav=observations["nav"][0],
+            current_nav=observations["nav"][1],
+            nav_delta=deltas["nav"],
+            prior_valuation=observations["valuation"][0],
+            current_valuation=observations["valuation"][1],
+            valuation_delta=deltas["valuation"],
+            prior_holding_ids=(prior.holding_id,),
+            current_holding_ids=(current.holding_id,),
+        ))
+    return changes
 
 
 def _change(change_type, *, prior=None, current=None, detail):
@@ -292,6 +329,10 @@ def _change(change_type, *, prior=None, current=None, detail):
         current_units=current.closing_units if current is not None else None,
         units_delta=None,
         detail=detail,
+        prior_nav=prior.closing_nav if prior is not None else None,
+        current_nav=current.closing_nav if current is not None else None,
+        prior_valuation=prior.valuation if prior is not None else None,
+        current_valuation=current.valuation if current is not None else None,
         prior_holding_ids=prior_ids,
         current_holding_ids=current_ids,
     )

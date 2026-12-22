@@ -11,6 +11,7 @@ from app.output.schemas import (
     ComparisonFieldSchema,
     ComparisonSchema,
     ErrorSchema,
+    HistoricalComparisonSchema,
     MatchSchema,
     SchemeSchema,
     SchemeTransactionAnalysisSchema,
@@ -133,7 +134,8 @@ def _analysis_model(summary: dict | None) -> SchemeTransactionAnalysisSchema | N
     converted = {key: _number(summary.get(key), key) for key in fields}
     return SchemeTransactionAnalysisSchema(
         isin=summary.get("isin"),
-        folio=summary.get("folio"),
+        # Keep the response field for compatibility but never echo raw folios.
+        folio=None,
         scheme_name=summary.get("scheme_name"),
         units_match=summary.get("units_match"),
         **converted,
@@ -252,12 +254,21 @@ def build_cas_response(
 
     Optional IDs, date, and opaque investor reference are copied only when a
     caller supplies them (or the processor payload already contains them).
-    This builder never creates identifiers and never returns investor name or
-    PAN from the raw CAS payload. Call ``model_dump(mode="json")`` for a
+    Parser-backed ``is_complete`` is copied the same way; ``None`` means
+    completeness is unknown. This builder never creates identifiers and never
+    returns investor name or PAN from the raw CAS payload. Call ``model_dump(mode="json")`` for a
     JSON-compatible dictionary suitable for the persistence result column.
     """
     if not isinstance(processing_result, dict):
         raise TypeError("processing_result must be a dictionary")
+    historical_payload = processing_result.get("historical_changes")
+    if historical_payload is not None and not isinstance(historical_payload, dict):
+        raise ValueError("historical_changes must be an object or null")
+    historical_changes = (
+        HistoricalComparisonSchema.model_validate(historical_payload)
+        if historical_payload is not None
+        else None
+    )
     cas_data = processing_result.get("cas_data")
     if not isinstance(cas_data, dict):
         raise ValueError("processing_result must contain cas_data as an object")
@@ -278,6 +289,9 @@ def build_cas_response(
     is_valid = processing_result.get("is_valid")
     if not isinstance(is_valid, bool):
         raise ValueError("processing_result.is_valid must be a boolean")
+    completeness = processing_result.get("is_complete")
+    if completeness is not None and not isinstance(completeness, bool):
+        raise ValueError("processing_result.is_complete must be a boolean or null")
     transaction_analysis = processing_result.get("transaction_analysis")
     if transaction_analysis is not None and not isinstance(transaction_analysis, dict):
         raise ValueError("transaction_analysis must be an object or null")
@@ -335,6 +349,7 @@ def build_cas_response(
         "status": processing_result.get("status", "COMPLETED"),
         "validation_status": "VALID" if is_valid else "INVALID",
         "is_valid": is_valid,
+        "is_complete": completeness,
         "schemes": mapped_schemes,
         "transaction_analysis": TransactionAnalysisSchema(
             scheme_summaries=[
@@ -351,6 +366,7 @@ def build_cas_response(
             ),
         ) if processing_result.get("transaction_analysis") is not None else None,
         "switch_analysis": switch_model,
+        "historical_changes": historical_changes,
         "errors": errors,
         "warnings": _error_items(processing_result.get("warnings", []), stage="processing"),
     })

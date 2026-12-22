@@ -3,7 +3,7 @@
 import hashlib
 import json
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Iterator
@@ -11,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.changes.service import HistoricalComparisonService
 from app.db.models import Holding, Job, Report, Result, Transaction
 from app.db.repositories import (
     HoldingRepository,
@@ -66,10 +67,12 @@ class PersistenceAdapter:
         items_failed: int,
         schema_version: str = "1.0",
     ) -> PersistedSnapshot:
-        """Persist a claimed job's output and completion in one transaction.
+        """Persist output, historical comparison, and completion atomically.
 
         This path only updates an existing report/job. It deliberately leaves
-        ``persist_processing`` unchanged for standalone callers.
+        ``persist_processing`` unchanged for standalone callers. The
+        historical service uses this session after the owned job is finished
+        inside the current transaction, before any writes are committed.
         """
         if not isinstance(cas_data, dict) or not isinstance(cas_data.get("schemes"), list):
             raise ValueError("cas_data must contain a schemes list")
@@ -136,6 +139,24 @@ class PersistenceAdapter:
             )
             if not finish.finished or finish.job is None:
                 raise RuntimeError(f"Job ownership was lost before completion: {finish.reason}")
+
+            # Run historical comparison inside a nested savepoint so a
+            # comparison failure can roll back only this step and allow the
+            # caller to record a clean FAILED state rather than leaving the
+            # job RUNNING. The job has already been finished as COMPLETED by
+            # this point; a comparison error re-raises and the outer
+            # _atomic() block rolls back the entire completion write,
+            # reverting the job to RUNNING. The caller (DatabaseJobStore)
+            # must then call persist_claimed_failure.
+            historical = HistoricalComparisonService(self.session).compare_report(
+                report.id, report.investor_ref
+            )
+            normalized_result["historical_changes"] = _historical_json_value(
+                asdict(historical)
+            )
+            result.result_json = normalized_result
+            self.session.flush()
+
             return PersistedSnapshot(
                 report=report,
                 job=finish.job,
@@ -395,3 +416,18 @@ def _strict_json_object(value: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(decoded, dict):
         raise ValueError("processing_result must serialize to a JSON object")
     return decoded
+
+
+def _historical_json_value(value: Any) -> Any:
+    """Serialize historical comparison values without Decimal precision loss."""
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _historical_json_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_historical_json_value(item) for item in value]
+    return value

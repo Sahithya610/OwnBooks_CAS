@@ -52,8 +52,12 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["filename"] == pdf_path.name
-    assert result["cas_data"]["investor_name"] == expected["investor"]["name"]
-    assert result["cas_data"]["pan"] == expected["investor"]["pan"]
+    # Privacy contract: raw investor identifiers never leave the service,
+    # but the legacy response shape keeps every key with a null value.
+    assert result["cas_data"]["investor_name"] is None
+    assert result["cas_data"]["pan"] is None
+    assert expected["investor"]["name"] not in response.text
+    assert expected["investor"]["pan"] not in response.text
     assert len(result["cas_data"]["schemes"]) == expected["scheme_count"]
     assert sum(len(s["transactions"]) for s in result["cas_data"]["schemes"]) == expected["transaction_count"]
     assert PASSWORD not in response.text
@@ -61,6 +65,7 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
     expected_error = _FIXTURE_EXPECTED_ERRORS.get(fixture)
     if expected_error:
         assert result["is_valid"] is False
+        assert result["is_complete"] is False
         assert any(expected_error in error for error in result["errors"])
         # Validation is a gate: invalid data never reaches any financial stage.
         assert result["matching_result"] is None
@@ -70,25 +75,38 @@ def test_synthetic_fixtures_through_upload_pipeline(tmp_path, fixture, monkeypat
 
     assert result["errors"] == []
     assert result["is_valid"] is True
+    assert result["is_complete"] is True
     parsed_schemes = result["cas_data"]["schemes"]
     analyses = result["transaction_analysis"]["scheme_summaries"]
     assert len(analyses) == expected["scheme_count"]
 
-    # Key by both folio and ISIN so repeated ISINs remain independent holdings.
-    scheme_by_id = {(s.get("folio"), s.get("isin")): s for s in parsed_schemes}
-    analysis_by_id = {(s.get("folio"), s.get("isin")): s for s in analyses}
-    assert len(scheme_by_id) == expected["scheme_count"]
-    assert len(analysis_by_id) == expected["scheme_count"]
-    for source in expected["schemes"]:
-        holding_id = (source["folio"], source["isin"])
-        assert holding_id in scheme_by_id
-        assert holding_id in analysis_by_id
-        extracted = scheme_by_id[holding_id]
-        summary = analysis_by_id[holding_id]
+    def _row_key(row):
+        return (
+            row.get("scheme_name") or "",
+            row.get("isin") or "",
+            row.get("valuation") if isinstance(row.get("valuation"), (int, float)) else 0,
+        )
+
+    # Raw folio numbers are redacted, so rows are paired by non-sensitive
+    # holding fields; repeated ISINs across distinct folios stay independent.
+    parsed_rows = sorted(parsed_schemes, key=_row_key)
+    expected_rows = sorted(
+        expected["schemes"], key=lambda scheme: (
+            scheme["scheme_name"], scheme["isin"], scheme["valuation"]
+        )
+    )
+    summary_rows = sorted(analyses, key=_row_key)
+    assert len(parsed_rows) == len(expected_rows) == expected["scheme_count"]
+    for extracted, source in zip(parsed_rows, expected_rows):
         assert extracted["scheme_name"] == source["scheme_name"]
+        assert extracted["folio"] is None
         assert extracted["closing_units"] == pytest.approx(source["closing_units"])
         assert extracted["nav"] == pytest.approx(source["nav"])
         assert extracted["valuation"] == pytest.approx(source["valuation"])
+        assert source["folio"] not in response.text
+    for summary, source in zip(summary_rows, expected_rows):
+        assert summary["scheme_name"] == source["scheme_name"]
+        assert summary["folio"] is None
         assert summary["current_value"] == pytest.approx(source["valuation"])
         assert summary["closing_units"] == pytest.approx(source["closing_units"])
         assert summary["units_match"] is True

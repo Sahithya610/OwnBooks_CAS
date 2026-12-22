@@ -225,6 +225,7 @@ def test_successful_duplicate_uses_cached_result_and_job_metadata(monkeypatch):
     first_row, second_row = first["results"][0], second["results"][0]
     assert first_row["job"]["status"] == "COMPLETED"
     assert first_row["job"]["database_status"] == "COMPLETED"
+    assert "historical_changes" not in first_row["result"]
     assert first_row["job"]["started_at"]
     assert first_row["job"]["completed_at"]
     assert first_row["job"]["duration_seconds"] >= 0

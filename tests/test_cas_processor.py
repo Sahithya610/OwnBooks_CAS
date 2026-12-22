@@ -7,6 +7,7 @@ import pytest
 
 from app.comparison.comparator import ComparisonPolicy, ComparisonStatus
 from app.extraction.pdf_reader import PDFPasswordRequiredError
+from app.output.builder import build_cas_response
 from app.services import cas_processor
 from app.db.repositories.arbitrage_fund import ArbitrageReferenceConflictError
 from scripts.make_synthetic_cas import generate_dataset
@@ -159,7 +160,34 @@ def test_processor_uses_latest_lookup_observation_on_or_before_statement_date(
     assert comparison["nav_comparison"]["reference_nav"] == expected_nav
     assert comparison["nav_comparison"]["difference"] == Decimal("10.40") - expected_nav
     assert set(comparison["nav_comparison"]) == {"cas_nav", "reference_nav", "difference"}
-    assert matched_row["reference_fund"]["nav"] == Decimal("9.00")
+    assert matched_row["reference_fund"]["nav"] == expected_nav
+    assert matched_row["reference_fund"]["nav_date"] == expected_date.isoformat()
+    assert matched_row["reference_fund"]["source"] == "provider-a"
+
+
+def test_response_output_uses_the_same_as_of_observation_as_comparison(monkeypatch):
+    _, matched_row = _install_minimal_valid_processor_inputs(monkeypatch)
+
+    result = cas_processor.process_cas_pdf(
+        "unused.pdf",
+        "statement.pdf",
+        reference_nav_lookup=lambda isin, statement_date, source: {
+            "isin": isin,
+            "nav": Decimal("10.30"),
+            "nav_date": date(2026, 6, 13),
+            "source": source,
+        },
+        reference_source="provider-a",
+    )
+    response = build_cas_response(result)
+    scheme = response.schemes[0]
+
+    assert matched_row["reference_fund"]["nav"] == Decimal("10.30")
+    assert scheme.arbitrage.nav == 10.30
+    assert scheme.arbitrage.nav_date == "2026-06-13"
+    assert scheme.arbitrage.source == "provider-a"
+    assert scheme.comparison.reference_date == "2026-06-13"
+    assert scheme.comparison.fields[0].arbitrage == 10.30
 
 
 def test_processor_excludes_future_only_reference_nav(monkeypatch):

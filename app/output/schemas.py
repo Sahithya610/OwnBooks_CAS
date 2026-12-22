@@ -1,5 +1,6 @@
 """Versioned, privacy-conscious CAS processing response models."""
 
+from decimal import Decimal
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -93,6 +94,49 @@ class ChangeSchema(BaseModel):
 
     type: str
     detail: str
+
+
+class HistoricalChangeSchema(BaseModel):
+    """One report-level holding change from persisted historical comparison."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    change_type: Literal[
+        "NEW_HOLDING", "REMOVED_HOLDING",
+        "UNITS_INCREASED", "UNITS_DECREASED", "UNITS_UNCHANGED", "UNITS_UNAVAILABLE",
+        "NAV_INCREASED", "NAV_DECREASED", "NAV_UNCHANGED", "NAV_UNAVAILABLE",
+        "VALUATION_INCREASED", "VALUATION_DECREASED", "VALUATION_UNCHANGED",
+        "VALUATION_UNAVAILABLE", "AMBIGUOUS_MATCH",
+    ]
+    prior_holding_id: str | None = None
+    current_holding_id: str | None = None
+    prior_holding_ids: list[str] = Field(default_factory=list)
+    current_holding_ids: list[str] = Field(default_factory=list)
+    folio_hash: str | None = None
+    isin: str | None = None
+    scheme_name: str | None = None
+    prior_units: Decimal | None = None
+    current_units: Decimal | None = None
+    units_delta: Decimal | None = None
+    prior_nav: Decimal | None = None
+    current_nav: Decimal | None = None
+    nav_delta: Decimal | None = None
+    prior_valuation: Decimal | None = None
+    current_valuation: Decimal | None = None
+    valuation_delta: Decimal | None = None
+    detail: str
+
+
+class HistoricalComparisonSchema(BaseModel):
+    """Report-level historical comparison, separate from reference NAV checks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["FIRST_REPORT", "COMPARED", "INCOMPLETE"]
+    current_report_id: str
+    previous_report_id: str | None = None
+    changes: list[HistoricalChangeSchema] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class OpportunityAnalysisSchema(BaseModel):
@@ -207,8 +251,10 @@ class CASResponseSchema(BaseModel):
     status: Literal["COMPLETED", "PARTIAL", "FAILED"]
     validation_status: Literal["VALID", "INVALID"]
     is_valid: bool
+    is_complete: bool | None = None
     schemes: list[SchemeSchema] = Field(default_factory=list)
     transaction_analysis: TransactionAnalysisSchema | None = None
     switch_analysis: SwitchAnalysisSchema | None = None
+    historical_changes: HistoricalComparisonSchema | None = None
     errors: list[ErrorSchema] = Field(default_factory=list)
     warnings: list[ErrorSchema] = Field(default_factory=list)

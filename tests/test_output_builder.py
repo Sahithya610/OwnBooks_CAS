@@ -100,6 +100,169 @@ def test_builder_maps_valid_response_and_serializes_decimals_as_json_numbers():
     assert "ABCDE1234F" not in json.dumps(payload)
 
 
+def test_builder_renders_first_report_historical_section():
+    raw = _processing_result()
+    raw["historical_changes"] = {
+        "status": "FIRST_REPORT",
+        "current_report_id": "report-current",
+        "previous_report_id": None,
+        "changes": [],
+        "warnings": [],
+    }
+
+    response = build_cas_response(raw)
+
+    assert response.historical_changes is not None
+    assert response.historical_changes.status == "FIRST_REPORT"
+    assert response.historical_changes.previous_report_id is None
+    assert response.historical_changes.changes == []
+
+
+def test_builder_renders_comparison_values_separately_from_reference_nav():
+    raw = _processing_result()
+    raw["historical_changes"] = {
+        "status": "COMPARED",
+        "current_report_id": "report-current",
+        "previous_report_id": "report-previous",
+        "changes": [
+            {
+                "change_type": "NAV_INCREASED",
+                "prior_holding_id": "holding-old",
+                "current_holding_id": "holding-current",
+                "prior_holding_ids": ["holding-old"],
+                "current_holding_ids": ["holding-current"],
+                "folio_hash": "safe-hash-only",
+                "isin": "INF000EXAMPLE1",
+                "scheme_name": "Example Fund - Direct Growth",
+                "prior_units": "12.000000",
+                "current_units": "12.000000",
+                "units_delta": "0.000000",
+                "prior_nav": "10.123456",
+                "current_nav": "10.123457",
+                "nav_delta": "0.000001",
+                "prior_valuation": "121.48",
+                "current_valuation": "121.48",
+                "valuation_delta": "0.00",
+                "detail": "NAV increased from 10.123456 to 10.123457.",
+            },
+            {
+                "change_type": "VALUATION_DECREASED",
+                "prior_holding_id": "holding-old",
+                "current_holding_id": "holding-current",
+                "prior_holding_ids": ["holding-old"],
+                "current_holding_ids": ["holding-current"],
+                "prior_units": "12.000000",
+                "current_units": "12.000000",
+                "units_delta": "0.000000",
+                "prior_nav": "10.123456",
+                "current_nav": "10.123457",
+                "nav_delta": "0.000001",
+                "prior_valuation": "121.48",
+                "current_valuation": "120.00",
+                "valuation_delta": "-1.48",
+                "detail": "Valuation decreased from 121.48 to 120.00.",
+            },
+            {
+                "change_type": "NEW_HOLDING",
+                "current_holding_id": "holding-added",
+                "current_holding_ids": ["holding-added"],
+                "detail": "Holding appears in the current report only.",
+            },
+            {
+                "change_type": "REMOVED_HOLDING",
+                "prior_holding_id": "holding-removed",
+                "prior_holding_ids": ["holding-removed"],
+                "detail": "Holding appears in the previous report only.",
+            },
+        ],
+        "warnings": [],
+    }
+
+    response = build_cas_response(raw)
+    payload = response.model_dump(mode="json")
+    historical_change = response.historical_changes.changes[0]
+
+    assert response.historical_changes.status == "COMPARED"
+    assert historical_change.change_type == "NAV_INCREASED"
+    assert historical_change.prior_nav == Decimal("10.123456")
+    assert historical_change.current_nav == Decimal("10.123457")
+    assert historical_change.nav_delta == Decimal("0.000001")
+    assert payload["historical_changes"]["changes"][0]["prior_nav"] == "10.123456"
+    assert response.schemes[0].transaction_analysis.folio is None
+    assert response.transaction_analysis.scheme_summaries[0].folio is None
+    assert "FOL-1" not in json.dumps(payload)
+    assert "ABCDE1234F" not in json.dumps(payload)
+    assert "Do Not Return" not in json.dumps(payload)
+    valuation_change = response.historical_changes.changes[1]
+    assert valuation_change.change_type == "VALUATION_DECREASED"
+    assert valuation_change.prior_valuation == Decimal("121.48")
+    assert valuation_change.current_valuation == Decimal("120.00")
+    assert {change.change_type for change in response.historical_changes.changes} >= {
+        "NEW_HOLDING",
+        "REMOVED_HOLDING",
+    }
+    assert response.schemes[0].comparison.fields[0].difference == 0.25
+
+
+def test_builder_renders_incomplete_missing_values_and_identity_warnings():
+    raw = _processing_result()
+    raw["historical_changes"] = {
+        "status": "INCOMPLETE",
+        "current_report_id": "report-current",
+        "previous_report_id": "report-previous",
+        "changes": [
+            {
+                "change_type": "VALUATION_UNAVAILABLE",
+                "prior_holding_id": "holding-old",
+                "current_holding_id": "holding-current",
+                "prior_holding_ids": ["holding-old"],
+                "current_holding_ids": ["holding-current"],
+                "folio_hash": None,
+                "isin": "INF000EXAMPLE1",
+                "scheme_name": "Example Fund - Direct Growth",
+                "prior_units": None,
+                "current_units": "12.000000",
+                "units_delta": None,
+                "prior_nav": None,
+                "current_nav": "10.500000",
+                "nav_delta": None,
+                "prior_valuation": None,
+                "current_valuation": "126.00",
+                "valuation_delta": None,
+                "detail": "Valuation is unavailable; previous=None, current=126.00.",
+            },
+            {
+                "change_type": "AMBIGUOUS_MATCH",
+                "prior_holding_ids": ["holding-duplicate-a", "holding-duplicate-b"],
+                "current_holding_ids": ["holding-current"],
+                "detail": "Holding identity is incomplete or duplicated.",
+            },
+        ],
+        "warnings": ["CURRENT_IDENTITY_INCOMPLETE:holding-current"],
+    }
+
+    historical = build_cas_response(raw).historical_changes
+
+    assert historical.status == "INCOMPLETE"
+    change = historical.changes[0]
+    assert change.change_type == "VALUATION_UNAVAILABLE"
+    assert change.prior_valuation is None
+    assert change.current_valuation == Decimal("126.00")
+    assert change.prior_nav is None
+    assert historical.changes[1].change_type == "AMBIGUOUS_MATCH"
+    assert historical.changes[1].prior_holding_ids == [
+        "holding-duplicate-a", "holding-duplicate-b"
+    ]
+    assert historical.warnings == ["CURRENT_IDENTITY_INCOMPLETE:holding-current"]
+
+
+def test_builder_accepts_older_processing_results_without_history():
+    response = build_cas_response(_processing_result())
+
+    assert response.historical_changes is None
+    assert response.schemes[0].comparison.status is None
+
+
 @pytest.mark.parametrize(
     "status",
     [
@@ -276,5 +439,6 @@ def test_v2_upload_returns_standard_response_and_legacy_route_remains_available(
     assert v2.json()["schema_version"] == "2.0"
     assert "cas_data" not in v2.json()
     assert v2.json()["processing_id"] is None
+    assert v2.json().get("historical_changes") is None
     assert legacy.status_code == 200, legacy.text
     assert "cas_data" in legacy.json()

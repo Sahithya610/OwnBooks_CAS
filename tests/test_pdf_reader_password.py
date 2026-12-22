@@ -88,7 +88,13 @@ def test_upload_endpoint_accepts_optional_password_and_cleans_temp_pdf(
     if expected_detail:
         assert expected_detail in response.json()["detail"]
     else:
-        assert "Avery Example" in response.json()["cas_data"]["investor_name"]
+        # Privacy contract since Phase 6D: the legacy v1 payload keeps its
+        # shape while raw investor identifiers are redacted to null.
+        payload = response.json()["cas_data"]
+        assert payload["investor_name"] is None
+        assert payload["pan"] is None
+        assert "Avery Example" not in response.text
+        assert "ABCDE1234F" not in response.text
     assert PASSWORD not in response.text
     assert temporary_paths
     assert all(not os.path.exists(path) for path in temporary_paths)
@@ -113,4 +119,14 @@ def test_upload_endpoint_remains_compatible_with_unencrypted_pdfs(tmp_path, monk
         )
 
     assert response.status_code == 200
-    assert response.json()["cas_data"]["investor_name"] == "Avery Example"
+    # Privacy contract since Phase 6D: raw investor identifiers are nulled in
+    # the legacy response while holdings and financial fields stay intact.
+    payload = response.json()["cas_data"]
+    assert payload["investor_name"] is None
+    assert payload["pan"] is None
+    assert payload["schemes"]
+    for scheme in payload["schemes"]:
+        assert scheme["folio"] is None
+        assert scheme["closing_units"] is not None
+    assert "Avery Example" not in response.text
+    assert "ABCDE1234F" not in response.text

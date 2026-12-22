@@ -11,7 +11,7 @@ import os
 import logging
 from pathlib import Path
 from threading import Barrier
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -19,6 +19,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from sqlalchemy import create_engine, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -26,6 +27,8 @@ from app.db.models import Holding, Job, Report, Result, Transaction
 from app.db.session import settings
 from app.db.persistence import PersistenceAdapter
 from app.db.repositories.job import JobRepository
+from app.db.repositories.result import ResultRepository
+from app.services.database_job_store import DatabaseJobStore
 
 
 def _postgres_session_factory(isolation_level: str | None = None):
@@ -89,6 +92,36 @@ def _cleanup_persistence_report(session_factory, investor_ref: str) -> None:
             cleanup_session.delete(report)
         if reports:
             cleanup_session.commit()
+
+
+def _claim_database_job_store_job(session_factory, label: str):
+    report_values = _persistence_report_values(label)
+    store = DatabaseJobStore(session_factory)
+    claimed, disposition = store.claim(
+        f"pg-claimed-terminal-{uuid4().hex}",
+        report_values=report_values,
+    )
+    assert disposition == "claimed"
+    store.mark_running(claimed["job_id"])
+    return store, claimed, report_values["investor_ref"]
+
+
+def _claimed_processing_result(*, valid: bool) -> dict:
+    return {
+        "is_valid": valid,
+        "cas_data": _valid_persistence_cas_data(),
+        "errors": [] if valid else ["controlled validation failure"],
+        "matching_result": {"matched_count": 1 if valid else 0, "unmatched_count": 0},
+    }
+
+
+def _claimed_processing_counts(*, valid: bool = True) -> dict[str, int]:
+    return {
+        "holdings_processed": 1,
+        "transactions_processed": 1,
+        "matched_holdings": 1 if valid else 0,
+        "unmatched_holdings": 0,
+    }
 
 
 @pytest.fixture
@@ -474,6 +507,227 @@ def test_postgresql_recovery_fences_out_stale_worker(
                     if report is not None:
                         cleanup_session.delete(report)
                 cleanup_session.commit()
+
+
+def test_postgresql_database_job_store_claimed_completion_persists_related_records(
+    postgres_session_factory,
+):
+    """The batch-facing store commits one claimed result and its CAS rows."""
+    store, claimed, investor_ref = _claim_database_job_store_job(
+        postgres_session_factory, "claimed-completion"
+    )
+
+    try:
+        completed = store.complete(
+            claimed["job_id"],
+            _claimed_processing_result(valid=True),
+            _claimed_processing_counts(),
+            0.25,
+        )
+
+        assert completed["status"] == "COMPLETED"
+        with postgres_session_factory() as verify_session:
+            job = verify_session.get(Job, UUID(claimed["job_id"]))
+            assert job is not None
+            report = verify_session.get(Report, job.report_id)
+            assert report is not None
+            assert str(job.report_id) == claimed["report_id"]
+            assert job.status == "COMPLETED"
+            assert job.result is not None
+            assert job.result.job_id == job.id
+            holdings = verify_session.scalars(
+                select(Holding).where(Holding.report_id == report.id)
+            ).all()
+            assert len(holdings) == 1
+            assert holdings[0].report_id == job.report_id
+            transactions = verify_session.scalars(
+                select(Transaction).where(Transaction.holding_id == holdings[0].id)
+            ).all()
+            assert len(transactions) == 1
+            assert transactions[0].holding_id == holdings[0].id
+            assert verify_session.scalar(
+                select(func.count(Result.id)).where(Result.job_id == job.id)
+            ) == 1
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_database_job_store_claimed_failure_persists_result_and_status(
+    postgres_session_factory,
+):
+    """A claimed validation failure stores its result and FAILED state together."""
+    store, claimed, investor_ref = _claim_database_job_store_job(
+        postgres_session_factory, "claimed-failure"
+    )
+
+    try:
+        failed = store.fail(
+            claimed["job_id"],
+            _claimed_processing_counts(valid=False),
+            0.15,
+            result=_claimed_processing_result(valid=False),
+            error_code="invalid_cas",
+            error_message="Controlled validation failure",
+        )
+
+        assert failed["status"] == "FAILED"
+        with postgres_session_factory() as verify_session:
+            job = verify_session.get(Job, UUID(claimed["job_id"]))
+            assert job is not None
+            assert job.status == "FAILED"
+            assert job.report_id == UUID(claimed["report_id"])
+            assert job.error_code == "invalid_cas"
+            assert job.result is not None
+            assert job.result.job_id == job.id
+            assert job.result.result_json["is_valid"] is False
+            assert verify_session.scalar(
+                select(func.count(Holding.id)).where(Holding.report_id == job.report_id)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .where(Holding.report_id == job.report_id)
+            ) == 0
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_claimed_completion_rolls_back_when_result_insert_fails(
+    postgres_session_factory, monkeypatch,
+):
+    """Late result insertion failure rolls back flushed holdings and transactions."""
+    store, claimed, investor_ref = _claim_database_job_store_job(
+        postgres_session_factory, "claimed-result-rollback"
+    )
+
+    def fail_result_insert(*args, **kwargs):
+        raise RuntimeError("controlled PostgreSQL result insert failure")
+
+    try:
+        monkeypatch.setattr(ResultRepository, "create", fail_result_insert)
+        with pytest.raises(RuntimeError, match="controlled PostgreSQL result insert failure"):
+            store.complete(
+                claimed["job_id"],
+                _claimed_processing_result(valid=True),
+                _claimed_processing_counts(),
+                0.3,
+            )
+
+        with postgres_session_factory() as verify_session:
+            job = verify_session.get(Job, UUID(claimed["job_id"]))
+            assert job is not None
+            assert job.status == "RUNNING"
+            assert job.result is None
+            assert verify_session.scalar(
+                select(func.count(Holding.id)).where(Holding.report_id == job.report_id)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .where(Holding.report_id == job.report_id)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Result.id)).where(Result.job_id == job.id)
+            ) == 0
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_stale_claim_generation_cannot_persist_claimed_completion(
+    postgres_session_factory,
+):
+    """Recovery and reassignment fence the original DatabaseJobStore worker."""
+    old_store, claimed, investor_ref = _claim_database_job_store_job(
+        postgres_session_factory, "claimed-stale-worker"
+    )
+    job_id = UUID(claimed["job_id"])
+    now = datetime.now(timezone.utc) + timedelta(hours=2)
+
+    try:
+        with postgres_session_factory() as recovery_session:
+            recovered = JobRepository(recovery_session).recover_stale_running(
+                timedelta(hours=1), now=now
+            )
+            assert recovered == 1
+            recovery_session.commit()
+
+        replacement_store = DatabaseJobStore(postgres_session_factory)
+        replacement, disposition = replacement_store.claim(
+            claimed["idempotency_key"]
+        )
+        assert disposition == "claimed"
+        assert replacement["claim_generation"] > claimed["claim_generation"]
+        replacement_store.mark_running(replacement["job_id"])
+
+        with pytest.raises(RuntimeError, match="claim is no longer owned"):
+            old_store.complete(
+                claimed["job_id"],
+                _claimed_processing_result(valid=True),
+                _claimed_processing_counts(),
+                0.3,
+            )
+
+        with postgres_session_factory() as verify_session:
+            job = verify_session.get(Job, job_id)
+            assert job.status == "RUNNING"
+            assert job.claim_generation == replacement["claim_generation"]
+            assert job.result is None
+            assert verify_session.scalar(
+                select(func.count(Holding.id)).where(Holding.report_id == job.report_id)
+            ) == 0
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .where(Holding.report_id == job.report_id)
+            ) == 0
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
+
+
+def test_postgresql_concurrent_claimed_completion_persists_only_one_snapshot(
+    postgres_session_factory,
+):
+    """Concurrent finalizers cannot leave duplicate report output records."""
+    store, claimed, investor_ref = _claim_database_job_store_job(
+        postgres_session_factory, "claimed-concurrent-completion"
+    )
+    barrier = Barrier(2)
+
+    def finish_once():
+        barrier.wait(timeout=10)
+        try:
+            store.complete(
+                claimed["job_id"],
+                _claimed_processing_result(valid=True),
+                _claimed_processing_counts(),
+                0.3,
+            )
+            return "completed"
+        except (IntegrityError, RuntimeError, ValueError):
+            return "rejected"
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = list(executor.map(lambda _: finish_once(), range(2)))
+
+        assert outcomes.count("completed") == 1
+        assert outcomes.count("rejected") == 1
+        with postgres_session_factory() as verify_session:
+            job = verify_session.get(Job, UUID(claimed["job_id"]))
+            assert job.status == "COMPLETED"
+            assert verify_session.scalar(
+                select(func.count(Holding.id)).where(Holding.report_id == job.report_id)
+            ) == 1
+            assert verify_session.scalar(
+                select(func.count(Transaction.id))
+                .join(Holding, Transaction.holding_id == Holding.id)
+                .where(Holding.report_id == job.report_id)
+            ) == 1
+            assert verify_session.scalar(
+                select(func.count(Result.id)).where(Result.job_id == job.id)
+            ) == 1
+    finally:
+        _cleanup_persistence_report(postgres_session_factory, investor_ref)
 
 
 def test_postgresql_persistence_adapter_commits_complete_snapshot(

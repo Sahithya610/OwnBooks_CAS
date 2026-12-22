@@ -7,11 +7,13 @@ from app.changes.detector import (
     ReportSnapshot,
     detect_historical_changes,
 )
+from app.changes.service import HistoricalComparisonService
 
 __all__ = [
     "ChangeDetectionResult",
     "HoldingChange",
     "HoldingSnapshot",
+    "HistoricalComparisonService",
     "ReportSnapshot",
     "detect_historical_changes",
 ]
