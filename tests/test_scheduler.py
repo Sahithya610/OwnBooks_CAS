@@ -86,6 +86,77 @@ def test_scheduler_manual_execution_uses_injected_providers_and_logs_counts(capl
     assert completed.duration_seconds >= 0
 
 
+def test_scheduler_forwards_database_provider_without_loading_reference_rows():
+    reports = [{"filename": "one.pdf", "pdf_bytes": b"pdf"}]
+    provider = type("DatabaseProvider", (), {
+        "source": "provider-a",
+        "get_reference_data": lambda self: pytest.fail(
+            "scheduler must forward the provider, not load rows itself"
+        ),
+        "get_nav_on_or_before": lambda self, *args: None,
+    })()
+    captured = {}
+
+    def batch_processor(provided_reports, **kwargs):
+        captured["reports"] = provided_reports
+        captured.update(kwargs)
+        return {"results": [], "summary": {}}
+
+    scheduler = DailyCASScheduler(
+        reports_provider=lambda: reports,
+        database_reference_provider=provider,
+        config=SchedulerConfig(),
+        batch_processor=batch_processor,
+    )
+
+    scheduler.run_now()
+
+    assert captured == {
+        "reports": reports,
+        "database_reference_provider": provider,
+    }
+
+
+def test_database_provider_failure_does_not_call_csv_provider():
+    from app.services.batch_processor import process_cas_batch
+    from app.services.job_store import InMemoryJobStore
+
+    class UnavailableDatabaseProvider:
+        source = "provider-a"
+
+        def get_reference_data(self):
+            raise RuntimeError("database reference is unavailable")
+
+        def get_nav_on_or_before(self, isin, statement_date, source=None):
+            raise AssertionError("lookup cannot run after reference retrieval fails")
+
+    def csv_provider_must_not_run():
+        pytest.fail("database mode invoked the CSV provider")
+
+    def isolated_batch(reports, *, database_reference_provider):
+        return process_cas_batch(
+            reports,
+            database_reference_provider=database_reference_provider,
+            job_store=InMemoryJobStore(),
+        )
+
+    scheduler = DailyCASScheduler(
+        reports_provider=lambda: [{
+            "filename": "database-failure.pdf",
+            "pdf_bytes": b"database provider failure",
+        }],
+        reference_data_provider=csv_provider_must_not_run,
+        database_reference_provider=UnavailableDatabaseProvider(),
+        config=SchedulerConfig(),
+        batch_processor=isolated_batch,
+    )
+
+    result = scheduler.run_now()
+
+    assert result["summary"]["failed_reports"] == 1
+    assert result["results"][0]["error"]["code"] == "reference_data_error"
+
+
 def test_scheduler_failure_is_logged_and_does_not_stop_scheduler(caplog):
     scheduler = DailyCASScheduler(
         lambda: [],

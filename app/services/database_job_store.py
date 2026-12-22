@@ -7,7 +7,8 @@ open while a worker processes a PDF.
 """
 
 from contextlib import contextmanager
-import re
+import logging
+from datetime import datetime, timedelta
 from typing import Any, Callable, Iterator
 from uuid import UUID
 
@@ -17,6 +18,9 @@ from app.db.models import Job
 from app.db.persistence import PersistenceAdapter
 from app.db.repositories import JobRepository, ReportRepository
 from app.db.session import SessionLocal
+from app.privacy import redact_filename, redact_sensitive_cas_payload, validate_investor_ref
+
+logger = logging.getLogger(__name__)
 
 
 class DatabaseJobStore:
@@ -45,6 +49,9 @@ class DatabaseJobStore:
         try:
             with session.begin():
                 yield session
+        except Exception:
+            session.rollback()
+            raise
         finally:
             session.close()
 
@@ -57,9 +64,10 @@ class DatabaseJobStore:
         """Create/find a logical job and atomically claim it in one transaction.
 
         ``report_values`` is required only when the key has no existing job.
-        This extended keyword is intentionally not yet wired into
-        ``process_cas_batch``; its input contract currently lacks a safe
-        investor reference.
+        ``process_cas_batch`` supplies it through its injectable
+        ``report_values_provider`` when this store is used for a new submission.
+        The provider must supply an approved opaque investor reference; this
+        store does not derive identity from CAS data.
         """
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValueError("idempotency_key must be a nonempty string")
@@ -163,6 +171,41 @@ class DatabaseJobStore:
                 items_failed=counts["items_failed"],
             )
             payload = self._job_payload(persisted.job, manager_status="COMPLETED")
+        except Exception as persistence_exc:
+            # persist_claimed_processing rolled back its _atomic() block on
+            # failure, so the job is back to RUNNING and no result row
+            # exists. Record a durable failure using a fresh session so the
+            # job is not left RUNNING indefinitely.
+            logger.error(
+                "CAS persistence failed after successful processing; recording failure",
+                extra={"event": "cas_job_persistence_failed", "job_id": normalized_id},
+            )
+            try:
+                with self.session_factory() as fail_session:
+                    failed_job = PersistenceAdapter(fail_session).persist_claimed_failure(
+                        job_id=UUID(normalized_id),
+                        claim_generation=generation,
+                        error_code="PERSISTENCE_FAILED",
+                        error_message="CAS result persistence failed after processing",
+                        items_total=counts["items_total"],
+                        items_processed=0,
+                        items_failed=counts["items_total"],
+                    )
+                    # Read relationships before detaching the committed job.
+                    persistence_exc.job_payload = self._job_payload(
+                        failed_job, manager_status="FAILED"
+                    )
+            except Exception:
+                logger.error(
+                    "Could not confirm failed job state",
+                    extra={
+                        "event": "cas_job_persistence_failure_unrecoverable",
+                        "job_id": normalized_id,
+                    },
+                )
+            finally:
+                self._claim_generations.pop(normalized_id, None)
+            raise
         finally:
             session.close()
 
@@ -221,6 +264,22 @@ class DatabaseJobStore:
         self._claim_generations.pop(normalized_id, None)
         return payload
 
+    def recover_stale_jobs(
+        self, stale_after: timedelta, *, now: datetime | None = None
+    ) -> int:
+        """Fail stale RUNNING jobs so a later claim can retry them.
+
+        Recovery runs in its own short transaction and never touches this
+        worker's active claim-generation cache; only jobs whose claims are
+        genuinely stale are affected.
+        """
+        if not isinstance(stale_after, timedelta) or stale_after <= timedelta(0):
+            raise ValueError("stale_after must be a positive timedelta")
+        with self._transaction() as session:
+            return JobRepository(session).recover_stale_running(
+                stale_after, now=now
+            )
+
     def _require_generation(self, job_id: str) -> int:
         generation = self._claim_generations.get(job_id)
         if generation is None:
@@ -270,7 +329,11 @@ class DatabaseJobStore:
             duration_seconds, (int, float)
         ) or duration_seconds < 0:
             raise ValueError("duration_seconds must be a nonnegative number")
-        wrapped = dict(result)
+        # Strip raw PAN, investor names and folio numbers before the payload
+        # reaches ``Result.result_json``. Hashed folio identities, holdings,
+        # transactions and statement metadata are preserved unchanged so the
+        # historical comparison pipeline keeps working.
+        wrapped = redact_sensitive_cas_payload(result)
         wrapped["_job_metadata"] = {
             "processing_counts": dict(processing_counts),
             "reported_duration_seconds": float(duration_seconds),
@@ -293,12 +356,11 @@ class DatabaseJobStore:
             raise ValueError(
                 "Unsupported report fields: " + ", ".join(sorted(unexpected))
             )
-        investor_ref = values["investor_ref"]
-        if not isinstance(investor_ref, str) or not investor_ref.strip():
-            raise ValueError("investor_ref must be a nonempty opaque string")
-        if re.fullmatch(r"[A-Z]{5}\d{4}[A-Z]", investor_ref.strip().upper()):
-            raise ValueError("Raw PAN values cannot be stored as investor_ref")
-        return dict(values)
+        return {
+            **values,
+            "investor_ref": validate_investor_ref(values["investor_ref"]),
+            "filename": redact_filename(values["filename"]),
+        }
 
     @staticmethod
     def _claim_disposition(reason: str) -> str:

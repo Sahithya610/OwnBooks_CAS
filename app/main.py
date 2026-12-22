@@ -1,30 +1,23 @@
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-import tempfile
 import os
+import tempfile
 import logging
-import time
+from typing import Awaitable, Callable
 
 from app.logging_config import configure_logging
+from app.config import settings
+from app.arbitrage.provider import DatabaseArbitrageReferenceProvider
 from app.output.builder import build_cas_response
 from app.output.schemas import CASResponseSchema
-from app.extraction.pdf_reader import (
-    PDFPasswordIncorrectError,
-    PDFPasswordRequiredError,
-    PDFOCRRequiredError,
-    PDFReadError,
+from app.services.application_service import (
+    CASApplicationService,
+    create_reference_provider,
 )
-from app.services.fund_matcher import (
-    InvalidCASDataError,
-    ReferenceDataError,
-)
-from app.services.cas_processor import (
-    EmptyPDFTextError,
-    FundMatchingExecutionError,
-    process_cas_pdf,
-)
+from app.services.batch_processor import process_cas_batch
+from app.services.cas_processor import process_cas_pdf
 from app.services.fund_matcher import (
     build_reference_match_index,
     load_default_reference_data,
@@ -52,21 +45,113 @@ app.add_middleware(
 )
 
 
-def _raise_logged_http_error(
-    status_code, detail, processing_started, *, error_code=None
-):
-    log_fields = {
-        "event": "cas_processing_failed",
-        "duration_seconds": round(time.perf_counter() - processing_started, 6),
-        "http_status": status_code,
-    }
-    if error_code:
-        log_fields["error_code"] = error_code
-    logger.error(
-        "CAS upload processing failed",
-        extra=log_fields,
+TrustedInvestorRefProvider = Callable[
+    [Request], str | None | Awaitable[str | None]
+]
+DatabaseJobStoreFactory = Callable[[], object]
+
+
+def get_reference_provider() -> DatabaseArbitrageReferenceProvider | None:
+    """Build the configured provider without opening a database session."""
+    source = settings.ARBITRAGE_REFERENCE_SOURCE
+    if source is None:
+        return None
+    try:
+        session_factory = get_reference_session_factory()
+        return DatabaseArbitrageReferenceProvider(session_factory, source=source)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Fund reference data is unavailable or invalid",
+        ) from exc
+
+
+def get_reference_session_factory():
+    """Resolve SessionLocal lazily so CSV-only deployments need no DB config."""
+    from app.db.session import SessionLocal
+
+    return SessionLocal
+
+
+def get_trusted_investor_ref_provider() -> TrustedInvestorRefProvider | None:
+    """Return the application's trusted identity integration, when installed.
+
+    Authentication/account identity is intentionally supplied by the host
+    application. This service does not derive it from CAS document contents.
+    """
+    return None
+
+
+def create_database_job_store():
+    """Build a store around the session factory, never a shared Session."""
+    from app.db.session import SessionLocal
+    from app.services.database_job_store import DatabaseJobStore
+
+    return DatabaseJobStore(SessionLocal)
+
+
+def get_database_job_store_factory() -> DatabaseJobStoreFactory:
+    """Expose a replaceable, lazy database job-store factory dependency."""
+    return create_database_job_store
+
+
+def _application_service(
+    job_store_factory: DatabaseJobStoreFactory,
+    investor_ref_provider: TrustedInvestorRefProvider | None,
+) -> CASApplicationService:
+    """Build the orchestration service from current module-level wiring.
+
+    Runners and settings are resolved at request time so existing dependency
+    overrides and module patches keep steering application behaviour.
+    """
+    return CASApplicationService(
+        settings=settings,
+        batch_runner=process_cas_batch,
+        processor=process_cas_pdf,
+        job_store_factory=job_store_factory,
+        reference_provider_factory=create_reference_provider,
+        investor_ref_resolver=investor_ref_provider,
     )
-    raise HTTPException(status_code=status_code, detail=detail)
+
+
+async def _store_upload_temporarily(
+    file: UploadFile, max_upload_size: int, temp_path: str
+) -> tuple[int, bytearray]:
+    """Stream one upload into an already-created temporary file with enforced limits.
+
+    The caller creates the temp file and owns cleanup so it is always deleted
+    regardless of which error (size-limit, empty, bad header) terminates
+    streaming.
+    """
+    total_bytes = 0
+    prefix = bytearray()
+    with open(temp_path, "wb") as temp_file:
+        while True:
+            chunk = await file.read(UPLOAD_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_upload_size:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Uploaded PDF exceeds the maximum allowed size",
+                )
+            if len(prefix) < 1024:
+                prefix.extend(chunk[: 1024 - len(prefix)])
+            temp_file.write(chunk)
+
+    if total_bytes == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if not has_pdf_header(prefix):
+        raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF")
+    return total_bytes, prefix
+
+
+def _http_exception_from_outcome(outcome) -> HTTPException:
+    return HTTPException(
+        status_code=outcome.status_code if outcome.status_code else 500,
+        detail=outcome.detail,
+    )
 
 
 @app.get("/")
@@ -120,13 +205,21 @@ def _scheduler_readiness():
 
 
 @app.get("/ready")
-def ready():
-    """Dependency readiness check; the unused database is intentionally omitted."""
+def ready(
+    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
+        get_reference_provider
+    ),
+):
+    """Check the configured reference source and scheduler readiness."""
     checks = {}
     is_ready = True
 
     try:
-        reference_data = load_default_reference_data()
+        reference_data = (
+            reference_provider.get_reference_data()
+            if reference_provider is not None
+            else load_default_reference_data()
+        )
         build_reference_match_index(reference_data)
         checks["reference_data"] = "available"
     except Exception:
@@ -154,9 +247,36 @@ def ready():
     return {"status": "ready", "checks": checks}
 
 
-@app.post("/reports/upload")
-async def upload_cas(file: UploadFile = File(...), password: str | None = Form(default=None)):
+def _sanitize_transport_http_exception(exc: HTTPException) -> HTTPException:
+    allowed_details = {
+        "A valid PDF filename is required",
+        "Uploaded file is empty",
+        "Uploaded file is not a valid PDF",
+        "Uploaded PDF exceeds the maximum allowed size",
+    }
+    safe_detail = (
+        exc.detail
+        if exc.status_code in {400, 413}
+        and isinstance(exc.detail, str)
+        and exc.detail in allowed_details
+        else "The request could not be processed"
+    )
+    return HTTPException(status_code=exc.status_code, detail=safe_detail)
 
+
+async def _process_upload_request(
+    *,
+    request: Request,
+    file: UploadFile,
+    password: str | None,
+    reference_provider: DatabaseArbitrageReferenceProvider | None,
+    investor_ref_provider: TrustedInvestorRefProvider | None,
+    job_store_factory: DatabaseJobStoreFactory,
+):
+    """Shared transport flow: stream, delegate to the service, translate.
+
+    Returns the privacy-safe v1 payload, or raises the mapped HTTPException.
+    """
     safe_filename = sanitize_pdf_filename(file.filename)
     if safe_filename is None:
         raise HTTPException(
@@ -165,11 +285,15 @@ async def upload_cas(file: UploadFile = File(...), password: str | None = Form(d
         )
 
     temp_path = None
-    processing_started = time.perf_counter()
     logger.info(
         "CAS upload processing started",
         extra={"event": "cas_processing_started"},
     )
+
+    # Pre-create the temp file so the finally block can always delete it,
+    # even if streaming raises an HTTPException mid-stream.
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as _tf:
+        temp_path = _tf.name
 
     try:
         max_upload_size = getattr(
@@ -177,116 +301,23 @@ async def upload_cas(file: UploadFile = File(...), password: str | None = Form(d
             "max_pdf_upload_size_bytes",
             get_max_pdf_upload_size_bytes(),
         )
-        total_bytes = 0
-        prefix = bytearray()
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=".pdf"
-        ) as temp_file:
-            temp_path = temp_file.name
-            while True:
-                chunk = await file.read(UPLOAD_READ_CHUNK_BYTES)
-                if not chunk:
-                    break
-                total_bytes += len(chunk)
-                if total_bytes > max_upload_size:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="Uploaded PDF exceeds the maximum allowed size",
-                    )
-                if len(prefix) < 1024:
-                    prefix.extend(chunk[: 1024 - len(prefix)])
-                temp_file.write(chunk)
-
-        if total_bytes == 0:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty")
-        if not has_pdf_header(prefix):
-            raise HTTPException(status_code=400, detail="Uploaded file is not a valid PDF")
-
-        result = process_cas_pdf(
-            temp_path,
+        await _store_upload_temporarily(file, max_upload_size, temp_path)
+        service = _application_service(job_store_factory, investor_ref_provider)
+        outcome = await service.process_upload(
+            pdf_path=temp_path,
             filename=safe_filename,
             password=password,
-        )
-        matching = result.get("matching_result") or {}
-        logger.info(
-            "CAS upload processing completed",
-            extra={
-                "event": "cas_processing_completed",
-                "duration_seconds": round(time.perf_counter() - processing_started, 6),
-                "status": "valid" if result["is_valid"] else "invalid",
-                "holdings_processed": len(result["cas_data"].get("schemes", [])),
-                "transactions_processed": sum(
-                    len(scheme.get("transactions", []))
-                    for scheme in result["cas_data"].get("schemes", [])
-                ),
-                "matched_holdings": matching.get("matched_count", 0),
-                "unmatched_holdings": matching.get("unmatched_count", 0),
-            },
-        )
-        return result
-
-    except PDFPasswordRequiredError:
-        _raise_logged_http_error(
-            400, "This PDF is password-protected; provide its password", processing_started
-        )
-    except PDFPasswordIncorrectError:
-        _raise_logged_http_error(400, "The PDF password is incorrect", processing_started)
-    except PDFOCRRequiredError:
-        _raise_logged_http_error(
-            400, "Scanned PDF content cannot be processed; OCR is required", processing_started
-        )
-    except PDFReadError:
-        _raise_logged_http_error(
-            400, "The PDF is corrupted or cannot be read", processing_started
-        )
-    except EmptyPDFTextError:
-        _raise_logged_http_error(400, "Could not extract text from PDF", processing_started)
-    except ReferenceDataError:
-        _raise_logged_http_error(
-            503, "Fund reference data is unavailable or invalid", processing_started
-        )
-    except InvalidCASDataError:
-        _raise_logged_http_error(
-            422, "CAS data is invalid for fund matching", processing_started
-        )
-    except FundMatchingExecutionError:
-        _raise_logged_http_error(
-            500, "Fund matching could not be completed", processing_started
-        )
-    except ValueError:
-        _raise_logged_http_error(
-            400, "CAS document is invalid or unsupported", processing_started
+            request=request,
+            reference_provider=reference_provider,
         )
     except HTTPException as exc:
-        allowed_details = {
-            "A valid PDF filename is required",
-            "Uploaded file is empty",
-            "Uploaded file is not a valid PDF",
-            "Uploaded PDF exceeds the maximum allowed size",
-        }
-        safe_detail = (
-            exc.detail
-            if exc.status_code in {400, 413}
-            and isinstance(exc.detail, str)
-            and exc.detail in allowed_details
-            else "The request could not be processed"
+        logger.error(
+            "CAS upload processing failed",
+            extra={"event": "cas_processing_failed", "http_status": exc.status_code},
         )
-        _raise_logged_http_error(
-            exc.status_code,
-            safe_detail,
-            processing_started,
-        )
-    except Exception as exc:
-        _raise_logged_http_error(
-            500,
-            "CAS processing could not be completed",
-            processing_started,
-            error_code=type(exc).__name__,
-        )
-
+        raise _sanitize_transport_http_exception(exc) from exc
     finally:
-        # 8. Delete temporary PDF
+        # Delete temporary PDF
         if temp_path and os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
@@ -303,12 +334,58 @@ async def upload_cas(file: UploadFile = File(...), password: str | None = Form(d
                 extra={"event": "uploaded_file_cleanup_failed"},
             )
 
+    if outcome is None or not outcome.succeeded:
+        raise _http_exception_from_outcome(outcome)
+    return outcome.result
+
+
+@app.post("/reports/upload")
+async def upload_cas(
+    request: Request,
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
+        get_reference_provider
+    ),
+    investor_ref_provider: TrustedInvestorRefProvider | None = Depends(
+        get_trusted_investor_ref_provider
+    ),
+    job_store_factory: DatabaseJobStoreFactory = Depends(
+        get_database_job_store_factory
+    ),
+):
+    return await _process_upload_request(
+        request=request,
+        file=file,
+        password=password,
+        reference_provider=reference_provider,
+        investor_ref_provider=investor_ref_provider,
+        job_store_factory=job_store_factory,
+    )
+
 
 @app.post("/v2/reports/upload", response_model=CASResponseSchema)
 async def upload_cas_standardized(
+    request: Request,
     file: UploadFile = File(...),
     password: str | None = Form(default=None),
+    reference_provider: DatabaseArbitrageReferenceProvider | None = Depends(
+        get_reference_provider
+    ),
+    investor_ref_provider: TrustedInvestorRefProvider | None = Depends(
+        get_trusted_investor_ref_provider
+    ),
+    job_store_factory: DatabaseJobStoreFactory = Depends(
+        get_database_job_store_factory
+    ),
 ):
-    """Return the standardized v2 envelope while retaining the v1 route."""
-    processing_result = await upload_cas(file=file, password=password)
+    """Return the standardized v2 envelope using the application service."""
+    processing_result = await _process_upload_request(
+        request=request,
+        file=file,
+        password=password,
+        reference_provider=reference_provider,
+        investor_ref_provider=investor_ref_provider,
+        job_store_factory=job_store_factory,
+    )
     return build_cas_response(processing_result)

@@ -1,5 +1,5 @@
 ﻿import re
-from datetime import datetime
+from datetime import date, datetime
 import math
 
 
@@ -433,7 +433,13 @@ def _is_empty_cas_statement(lines, cas_data):
         r"consolidated\s+(?:account\s+)?statement|statement\s+of\s+account",
         normalized_text,
     ))
-    has_statement_information = cas_data["statement_period"] is not None
+    # Externally supplied or partially built dictionaries may omit the
+    # statement-period key; treat that as absent information, never as proof
+    # of a valid empty statement.
+    statement_period = (
+        cas_data.get("statement_period") if isinstance(cas_data, dict) else None
+    )
+    has_statement_information = statement_period is not None
     has_holding_markers = any(
         line == "Field Details"
         or re.search(r"\b(?:Folio|ISIN|Scheme\s+Code|Scheme\s+Name|AMC)\b", line, re.IGNORECASE)
@@ -483,3 +489,43 @@ def parse_cas_text(text):
         raise CASParseError("Unsupported or unrecognized CAS layout: no structural markers found")
 
     return cas_data
+
+
+def statement_completeness_evidence(text, cas_data):
+    """Return parser-supported completeness evidence as ``bool`` or ``None``.
+
+    A parsed statement is considered structurally complete only when it uses a
+    recognized holdings layout, or the parser's explicit empty-statement
+    branch, and includes a valid statement period. The caller must also apply
+    validation errors before declaring the snapshot complete. Unknown text or
+    externally supplied parser output produces ``None`` rather than assuming
+    completeness from a successful function call.
+    """
+    if not isinstance(text, str) or not isinstance(cas_data, dict):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    schemes = cas_data.get("schemes")
+    if not isinstance(schemes, list):
+        return None
+
+    recognized_holdings_layout = bool(schemes) and (
+        any(line == "Field Details" for line in lines)
+        or any(_is_compact_table_header(line) for line in lines)
+    )
+    recognized_empty_layout = not schemes and _is_empty_cas_statement(lines, cas_data)
+    if not recognized_holdings_layout and not recognized_empty_layout:
+        return None
+
+    period = cas_data.get("statement_period")
+    if not isinstance(period, dict):
+        return False
+    start = period.get("start")
+    end = period.get("end")
+    if not isinstance(start, str) or not isinstance(end, str):
+        return False
+    try:
+        date.fromisoformat(start)
+        date.fromisoformat(end)
+    except ValueError:
+        return False
+    return True
