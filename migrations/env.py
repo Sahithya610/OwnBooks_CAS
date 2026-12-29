@@ -3,7 +3,15 @@ from logging.config import fileConfig
 from alembic import context
 
 from app.db.session import Base, settings
-from app.db import models  # noqa: F401 - registers all models with Base.metadata
+from app.db import models  # noqa: F401
+
+
+def include_cas_object(obj, name, type_, reflected, compare_to):
+    table = obj if type_ == "table" else getattr(obj, "table", None)
+    return getattr(table, "name", None) not in {
+        "scrape_targets", "scrape_runs", "fund_observations", "nav_observations",
+        "alembic_version_scraping",
+    }
 
 
 # Alembic configuration
@@ -31,6 +39,7 @@ def run_migrations_offline() -> None:
     context.configure(
         url=url,
         target_metadata=target_metadata,
+        include_object=include_cas_object,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
@@ -56,6 +65,7 @@ def run_migrations_online() -> None:
         context.configure(
             connection=connection,
             target_metadata=target_metadata,
+            include_object=include_cas_object,
             compare_type=True,
         )
 

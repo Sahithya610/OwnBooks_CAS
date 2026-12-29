@@ -16,3 +16,4 @@ python-multipart
 alembic
 Pillow
 psycopg[binary]
+beautifulsoup4
