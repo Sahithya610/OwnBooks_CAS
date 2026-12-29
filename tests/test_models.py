@@ -1,6 +1,7 @@
 from sqlalchemy.orm import configure_mappers
 
 from app.db.session import Base
+from app.scraping import models as scraping_models  # noqa: F401
 from app.db.models import (
     Report,
     Job,
@@ -21,12 +22,21 @@ def test_all_models_are_registered():
         "transactions",
         "arbitrage_funds",
         "results",
-        "config_rules"
+        "config_rules",
+    }
+    expected_scraping = {
+        "scrape_targets",
+        "scrape_runs",
+        "fund_observations",
+        "nav_observations",
+        "fund_schemes",
     }
 
     actual_tables = set(Base.metadata.tables.keys())
 
     assert actual_tables == expected_tables
+    assert set(scraping_models.ScrapingBase.metadata.tables) == expected_scraping
+    assert actual_tables.isdisjoint(expected_scraping)
 
 
 def test_model_relationships():

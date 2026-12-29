@@ -10,6 +10,8 @@ import logging
 from typing import Awaitable, Callable
 
 from app.logging_config import configure_logging
+from app.api.scraping import router as scraping_router
+from contextlib import asynccontextmanager
 from app.config import settings
 from app.arbitrage.provider import DatabaseArbitrageReferenceProvider
 from app.output.builder import build_cas_response
@@ -36,7 +38,22 @@ from app.upload_security import (
 
 configure_logging()
 logger = logging.getLogger(__name__)
-app = FastAPI(title="OwnBooks CAS Microservice")
+@asynccontextmanager
+async def _lifespan(application: FastAPI):
+    from app.scraping.settings import scraping_enabled
+    if not scraping_enabled():
+        yield
+        return
+    from app.scraping.db import dispose_scraping_database, get_scraping_database
+    get_scraping_database()
+    try:
+        yield
+    finally:
+        dispose_scraping_database()
+
+
+app = FastAPI(title="OwnBooks CAS Microservice", lifespan=_lifespan)
+app.include_router(scraping_router)
 app.state.cas_scheduler = None
 app.state.max_pdf_upload_size_bytes = get_max_pdf_upload_size_bytes()
 app.add_middleware(
