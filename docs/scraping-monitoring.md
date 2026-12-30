@@ -98,7 +98,7 @@ does not apply. Never infer valuation or publication time from retrieval time.
 
 ## GET reports
 
-The standalone application's monitoring router exposes three read-only operations.
+The standalone application exposes the following read-only monitoring operations.
 The following list replaces the previous overview, nested detail and NAV paths.
 There are no compatibility aliases.
 
@@ -106,7 +106,20 @@ There are no compatibility aliases.
 | --- | --- |
 | `/scraping/health` | Database, scheduler, worker capacity, expired leases and missing heartbeats |
 | `/scraping/monitoring` | Current targets, job totals, per-website reliability, NAV counts, scheduler, worker summary, providers and activity |
-| `/scraping/monitoring/{resource}` | One of the eight resources below |
+| `/scraping/monitoring/{resource}` | Targets, runs, analytics, NAV, scheduler, workers or providers |
+| `/scraping/monitoring/schemes` and `/scraping/monitoring/schemes/{source_identifier}` | Scheme inventory and detail |
+| `/scraping/monitoring/amcs` and `/scraping/monitoring/amcs/{amc_name}` | Provider fund houses and detail |
+| `/scraping/monitoring/data-quality` | Metadata coverage, NAV integrity and paged review groups |
+| `/scraping/monitoring/metadata-syncs` | Synchronization history, newest start first with descending UUID as tie-breaker |
+
+Use `metadata-syncs?source_name=MFNAV&page_size=1` for the latest attempt.
+Optional exact filters are `source_name` and `status` (RUNNING, SUCCESS, PARTIAL,
+FAILED). The inclusive `start_date` and `end_date` apply to the UTC start day.
+Use `page` and `page_size` (defaults 1 and 20, maximum size 100). Duration
+is elapsed seconds or null for a running attempt. The report includes all five
+counters. Only known failure labels and aggregate reason counts are shown.
+Unrecognized error summaries return `[redacted]`. Individual unresolved codes
+are not stored in this history.
 
 Health takes no filters. A reachable database with unverified scheduler
 telemetry returns degraded (503). Missing database access returns unavailable
@@ -159,9 +172,17 @@ filter uses the current provider label, including on historical observations.
 An unfiltered request retains observations without metadata. The original
 `fund_name` always comes from the observation. See [enrichment](mfnav-collection.md).
 
+The path already selects `nav`. Clients may also send one matching `resource=nav`.
+For example, `nav?view=latest&page=1&page_size=5` and
+`nav?resource=nav&view=latest&page=1&page_size=5` are equivalent.
+NAV supports `period=24h|7d|30d|all` or paired timezone-aware `start` and `end`
+with optional `period=custom`. Bounded windows select UTC valuation dates
+touched by the interval (end exclusive), intersected with any explicit date
+limits. Use `as_of_date` separately from bounded windows.
+
 NAV accepts `amc_name`, `source_name`, `source_identifier`, `start_date` and `end_date`
 (inclusive). The default is latest per fund. Providing both identity fields
-selects history unless a freshness status or explicit view is supplied.
+selects history unless a freshness status, as-of date or explicit view is supplied.
 
 * `nav?source_name=MFNAV&source_identifier=123456` returns all fund observations.
 * `nav?view=history` returns paginated history including repeated snapshots.
@@ -174,6 +195,61 @@ rows. Overview filters the latest valuation by the UTC dates touched by an
 explicit report window. Undated watchlist entries appear only without date
 bounds. Live state, suspensions, consecutive failures and process counters are
 current snapshots, independent of the reporting window.
+
+## Scheme and NAV queries
+
+Use the standalone app on port 8010. List pages start at 1, default to 20
+items and accept at most 100. Provider and scheme code are exact strings.
+Use `source_name` on scheme and AMC details to resolve a 409 ambiguity.
+An absent detail returns 404. An empty page retains the filtered total.
+
+* `schemes` reads only fund_schemes. Use `search` for a literal case-insensitive
+  substring of the scheme name, `source_name` and `source_identifier` for identity,
+  and case-insensitive equality for `isin`, `amc_name`, `category` and `sub_category`.
+  Sort by `scheme_name` (default), `amc_name`, `category` or `source_identifier`
+  with `sort_by` and `sort_order=asc|desc`. Provider and code resolve ties.
+* `nav?granularity=raw` includes every successful observation. Use
+  `granularity=daily` for one per provider, code and valuation date. Both
+  imply history. The greatest scraped_at, then greatest observation UUID,
+  selects the canonical row. The successful-run composite FK enforces provenance.
+* `nav?view=latest` uses the two newest distinct canonical dates. The signed
+  absolute change is current minus previous. The percentage is that difference
+  times 100 divided by previous, rounded half-even to six decimal places.
+  Missing previous prices yield two null changes. Previous zero yields a null
+  percentage. Current zero after a positive price yields -100%. Decimal values
+  serialize as strings. Price changes exclude distributions and investor cash
+  flows and cannot measure total investment returns.
+* `nav?source_name=MFNAV&as_of_date=2026-12-28` restricts valuation dates
+  before ranking. Check current_observation_date and exact_match. No earlier
+  observation means no row. This can include later corrections retrieved for
+  that valuation date. Do not combine with history, granularity, ranges or
+  freshness status. The lookup uses current metadata and no live watchlist.
+
+## AMC metrics and quality
+
+`amcs` groups by provider and exact nonblank AMC spelling. It accepts
+`source_name`, case-insensitive `amc_name`, literal substring `search`,
+`sort_order` and `sort_by=amc_name|schemes|nav_observations|latest_observation_date`.
+Distribution uses all schemes in provider scope before AMC filtering, including
+unknown houses. Metadata completeness requires all five nonblank labels
+(scheme, AMC, ISIN, category and subcategory). Counts include schemes without
+prices. URL-encode the exact AMC label for detail. Use page for associated
+schemes and category_page for the category breakdown. Both use page_size.
+
+`data-quality` evaluates the whole inventory. Page and page_size bound the
+duplicate ISIN and AMC spelling groups. Missing includes null and whitespace,
+while blank counts only non-null whitespace or empty strings. Coverage uses
+all schemes for metadata and all raw observations for linkage. Empty denominators
+return null. Repeated trimmed, uppercased ISINs may occur within and across
+houses simultaneously. Unknown houses are counted separately. Case, spacing
+and punctuation variants are review candidates with representative labels.
+No automatic merge or composite score is applied.
+
+For each provider, scheme and valuation date, k distinct run IDs contribute
+k minus one expected repeat retrievals. Additional rows in those same runs
+are possible snapshot duplicates. Neither establishes corruption. Negative or
+nonfinite NAVs, invalid run links and duplicate provider keys trigger an
+integrity indicator. Failed run counts cover all retained scraping jobs.
 
 ## Measurement contracts
 

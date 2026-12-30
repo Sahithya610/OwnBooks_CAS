@@ -5,8 +5,9 @@ Only the published scheme and NAV data is consumed, never calculated metrics.
 """
 
 import json
+import logging
 import re
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from decimal import Decimal
@@ -66,6 +67,8 @@ class _Scheme(BaseModel):
     isin: object = None
     category: object = None
     sub_category: object = None
+    scheme_category: object = None
+    scheme_sub_category: object = None
 
 
 class _Page(BaseModel):
@@ -158,6 +161,9 @@ def validation_context(model: type[BaseModel], *, page: int | None = None,
 class MFNAVProvider:
     """Fetch the entire reported date snapshot before handing it to the worker."""
 
+    def __init__(self, *, on_snapshot: Callable[[list[tuple[_Scheme, datetime]]], None] | None = None):
+        self._on_snapshot = on_snapshot
+
     async def _pages(self, website_url: str, fetcher: HTTPFetcher) -> AsyncIterator[tuple[date, _Page, FetchResult]]:
         url = normalize_website_url(website_url)
         if url == LATEST_URL:
@@ -200,8 +206,11 @@ class MFNAVProvider:
 
     async def collect(self, *, website_url: str, fetcher: HTTPFetcher) -> NAVBatch:
         observations: list[NAVResult] = []
+        snapshot = [] if self._on_snapshot and normalize_website_url(website_url) == LATEST_URL else None
         async for day, page, response in self._pages(website_url, fetcher):
             number = page.page
+            if snapshot is not None:
+                snapshot.extend((row, response.fetched_at) for row in page.data)
             for index, row in enumerate(page.data):
                 with validation_context(NAVResult, page=number, record_index=index, row=row):
                     observations.append(NAVResult(
@@ -215,4 +224,10 @@ class MFNAVProvider:
                         source_updated_at=None,
                     ))
         with validation_context(NAVBatch):
-            return NAVBatch(observations=tuple(observations), response_code=response.status_code)
+            batch = NAVBatch(observations=tuple(observations), response_code=response.status_code)
+        if snapshot is not None:
+            try:
+                self._on_snapshot(snapshot)
+            except Exception:
+                logging.error("Unable to submit MFNAV metadata snapshot")
+        return batch

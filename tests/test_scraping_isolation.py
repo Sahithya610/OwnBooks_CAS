@@ -21,6 +21,7 @@ BASE = import_module("migrations_scraping.versions.a16b7c8d9e20_scraping_baselin
 REC = import_module("migrations_scraping.versions.b27c8d9e0f31_scraping_recovery")
 NAV = import_module("migrations_scraping.versions.c38d9e0f1a42_nonnegative_nav")
 SCHEMES = import_module("migrations_scraping.versions.d49e0f1a2b53_fund_schemes")
+SYNC = import_module("migrations_scraping.versions.e5af102b3c64_metadata_sync")
 
 
 @pytest.fixture(autouse=True)
@@ -100,9 +101,9 @@ def test_api_and_scheduler_share_scraping_binding(monkeypatch):
 
 def test_disjoint_metadata_and_revision_graphs():
     from app.db import models as cas
-    assert set(ScrapingBase.metadata.tables) == set(COLUMNS) | {"fund_schemes"}
+    assert set(ScrapingBase.metadata.tables) == set(COLUMNS) | {"fund_schemes", "metadata_syncs"}
     assert set(cas.Base.metadata.tables).isdisjoint(ScrapingBase.metadata.tables)
-    for ini, head in (("alembic.ini", "3b6a1df9c42e"), ("alembic_scraping.ini", SCHEMES.revision)):
+    for ini, head in (("alembic.ini", "3b6a1df9c42e"), ("alembic_scraping.ini", SYNC.revision)):
         graph = ScriptDirectory.from_config(Config(str(ROOT / ini)))
         assert graph.get_heads() == [head]
         if ini == "alembic_scraping.ini":
@@ -110,6 +111,7 @@ def test_disjoint_metadata_and_revision_graphs():
             assert REC.down_revision == BASE.revision
             assert NAV.down_revision == REC.revision
             assert SCHEMES.down_revision == NAV.revision
+            assert SYNC.down_revision == SCHEMES.revision
 
 
 def test_frozen_inventory_and_recovery_scope():

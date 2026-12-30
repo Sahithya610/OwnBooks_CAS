@@ -2,6 +2,7 @@
 
 import os
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import get_args
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from sqlalchemy import and_, case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
-from app.scraping.analytics import page_of, paginate
+from app.scraping.analytics import paginate, window_page
 from app.scraping.models import FundScheme as S, NAVObservation as N
 from app.scraping.monitoring_schemas import Freshness
 
@@ -76,6 +77,8 @@ def classify(day, calendar):
 
 
 def filters(source=None, identifier=None, start=None, end=None):
+    # The composite FK requires the matching run's status to equal run_status.
+    yield N.run_status == "SUCCESS"
     if source:
         yield N.source_name == source
     if identifier:
@@ -95,40 +98,42 @@ def _with_metadata(query, identity, amc_name):
     return query.where(S.amc_name == amc_name) if amc_name else query
 
 
-def amcs(db: Session, page: int, size: int, source: str | None):
-    query = (select(S.source_name, S.amc_name, func.count().label("schemes"))
-             .where(S.amc_name.is_not(None)).group_by(S.source_name, S.amc_name)
-             .order_by(S.source_name, S.amc_name))
-    if source:
-        query = query.where(S.source_name == source)
-    return paginate(db, query, page, size)
+def daily_rank():
+    return func.row_number().over(
+        partition_by=(N.source_name, N.source_identifier, N.observation_date),
+        order_by=(N.scraped_at.desc(), N.id.desc()),
+    ).label("daily_rank")
 
 
-def history(db: Session, page: int, size: int, amc_name=None, **params):
+def history(db: Session, page: int, size: int, amc_name=None, granularity="raw", **params):
     query = _with_metadata(select(N.__table__).select_from(N), N, amc_name)
-    query = query.where(*filters(**params)).order_by(
-        N.observation_date.desc(), N.scraped_at.desc(), N.id.desc())
-    return paginate(db, query, page, size)
+    if granularity == "daily":
+        ranked = select(N.id, daily_rank()).where(*filters(**params)).subquery()
+        query = query.join(ranked, ranked.c.id == N.id).where(ranked.c.daily_rank == 1)
+    else:
+        query = query.where(*filters(**params))
+    query = query.order_by(N.observation_date.desc(), N.scraped_at.desc(), N.id.desc())
+    return (window_page if granularity == "daily" else paginate)(db, query, page, size)
 
 
 def inventory(now: datetime, rules: dict[str, PublicationPolicy], source=None, identifier=None,
-              start=None, end=None, amc_name=None):
+              start=None, end=None, amc_name=None, as_of_date=None):
     """Rank by valuation date, then retrieval time. Keep every snapshot in the count."""
     key = (N.source_name, N.source_identifier)
     ranked = select(
         *key, N.fund_name, N.observation_date, N.closing_nav, N.scraped_at, N.source_updated_at,
         func.count().over(partition_by=key).label("observation_count"),
-        func.row_number().over(partition_by=(*key, N.observation_date),
-                               order_by=(N.scraped_at.desc(), N.id.desc())).label("daily_rank"),
-    ).where(*filters(source, identifier)).cte("ranked_nav")
+        daily_rank(),
+    ).where(*filters(source, identifier, end=as_of_date)).cte("ranked_nav")
     r = ranked.c
     order = dict(partition_by=(r.source_name, r.source_identifier), order_by=r.observation_date.desc())
-    daily = select(ranked, func.lead(r.observation_date).over(**order).label("previous_observation_date"),
+    daily = select(ranked, func.lead(r.observation_date, type_=r.observation_date.type).over(**order).label("previous_observation_date"),
+                   func.lead(r.closing_nav, type_=r.closing_nav.type).over(**order).label("previous_nav"),
                    func.row_number().over(**order).label("latest")).where(r.daily_rank == 1).cte("daily_nav")
     d = daily.c
     rows = select(d.source_name, d.source_identifier, d.fund_name, d.observation_date, d.closing_nav,
                   d.scraped_at, d.source_updated_at, d.observation_count,
-                  d.previous_observation_date).where(d.latest == 1)
+                  d.previous_observation_date, d.previous_nav).where(d.latest == 1)
     # A small explicit inventory lets an operator track never-observed instruments.
     watch = [select(literal(name).label("source_name"), literal(code).label("source_identifier"),
                     literal(fund).label("fund_name"))
@@ -138,7 +143,7 @@ def inventory(now: datetime, rules: dict[str, PublicationPolicy], source=None, i
         expected = union_all(*watch).cte("watched")
         w = expected.c
         absent = select(w.source_name, w.source_identifier, w.fund_name,
-                        literal(None), literal(None), literal(None), literal(None), literal(0), literal(None)
+                        literal(None), literal(None), literal(None), literal(None), literal(0), literal(None), literal(None)
                         ).where(~select(1).select_from(ranked).where(
                             r.source_name == w.source_name, r.source_identifier == w.source_identifier).exists())
         rows = rows.union_all(absent)
@@ -162,21 +167,32 @@ def inventory(now: datetime, rules: dict[str, PublicationPolicy], source=None, i
     return query.subquery()
 
 
-def latest(db: Session, now: datetime, page: int, size: int, freshness=None, **params):
-    funds = inventory(now, policies(), **params)
+def changes(current: Decimal | None, previous: Decimal | None):
+    """Signed price movement. Round only the percentage, never the stored NAV."""
+    if current is None or previous is None:
+        return None, None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        delta = current - previous
+        percent = None if previous == 0 else (delta * 100 / previous).quantize(
+            Decimal("0.000001"), rounding=ROUND_HALF_EVEN
+        )
+        return delta, percent
+
+
+def latest(db: Session, now: datetime, page: int, size: int, freshness=None, as_of_date=None, **params):
+    funds = inventory(now, {} if as_of_date else policies(), as_of_date=as_of_date, **params)
     query = select(funds)
     if freshness:
         query = query.where(funds.c.freshness == freshness)
-    # Ranking the history twice per page would dominate the cost of large feeds.
-    statement = query.add_columns(func.count().over().label("matched")).order_by(
-        funds.c.source_name, funds.c.source_identifier).limit(size).offset((page - 1) * size)
-    rows = [dict(row) for row in db.execute(statement).mappings()]
-    total = rows[0]["matched"] if rows else 0
-    if not rows and page > 1:
-        total = db.scalar(select(func.count()).select_from(query.subquery()))
-    for row in rows:
-        row.pop("matched")
-    return page_of(rows, page, size, total)
+
+    def project(row):
+        row["absolute_change"], row["percentage_change"] = changes(row["closing_nav"], row["previous_nav"])
+        row.update(current_nav=row["closing_nav"], current_observation_date=row["observation_date"],
+                   as_of_date=as_of_date, exact_match=row["observation_date"] == as_of_date if as_of_date else None)
+        return row
+
+    return window_page(db, query.order_by(funds.c.source_name, funds.c.source_identifier), page, size, project)
 
 
 def counts(db: Session, now: datetime, **params) -> dict[str, int]:

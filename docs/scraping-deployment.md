@@ -97,7 +97,7 @@ does not validate an actual destination and must not be piped into a database.
 ```
 
 Expect root a16b7c8d9e20, recovery b27c8d9e0f31, NAV c38d9e0f1a42
-and head d49e0f1a2b53. Future revisions require a
+scheme metadata d49e0f1a2b53 and head e5af102b3c64. Future revisions require a
 separate reviewed change. Do not run autogeneration to reconstruct this baseline.
 
 Before writes, stop scraping writers and wait for outstanding attempts. Preserve
@@ -171,8 +171,24 @@ It adds only public.fund_schemes, its unique provider key and AMC index.
 Downgrade refuses populated metadata. Confirm the new revision and the
 runtime role's SELECT, INSERT and UPDATE access to that table before
 collection, monitoring or enrichment. The migration grants no privileges.
-The read-only schema audit now expects five business tables. The historical
-baseline comparison still expects four.
+
+**From the scheme metadata revision**
+
+Review e5af102b3c64 with the authorized scraping migration account in an
+isolated shell. Confirm the configured test database and parent revision first.
+The upgrade creates only public.metadata_syncs with a UUID primary key.
+Downgrade requires an empty history table and an exclusive lock.
+
+```powershell
+.\.venv\Scripts\python.exe -m alembic -c alembic_scraping.ini upgrade d49e0f1a2b53:e5af102b3c64 --sql
+```
+
+After approval and upgrade, a test database owner can review and issue
+`GRANT SELECT, INSERT, UPDATE ON TABLE public.metadata_syncs TO ownbooks_scraping_runtime_test;`
+in ownbooks_scraping_test only. No DELETE, ownership change or CAS grants
+are needed. Return to the restricted runtime shell for the read-only audit.
+It expects six business tables. The historical baseline comparison still
+expects four. Enable [scheduled refresh](mfnav-collection.md) only after review.
 
 ## 5. Dedicated PostgreSQL regression
 

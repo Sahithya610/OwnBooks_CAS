@@ -68,7 +68,7 @@ def test_dedicated_postgres_recovery_schema(pg_engine):
         }
         assert connection.exec_driver_sql(
             "SELECT version_num FROM public.alembic_version_scraping"
-        ).scalar_one() == "d49e0f1a2b53"
+        ).scalar_one() == "e5af102b3c64"
         for name, table in ScrapingBase.metadata.tables.items():
             columns = {c["name"]: c for c in catalog.get_columns(name)}
             assert set(columns) == set(table.c.keys())

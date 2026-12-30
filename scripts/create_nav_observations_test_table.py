@@ -1,5 +1,3 @@
-"""Run from the repository root with python -m scripts.create_nav_observations_test_table."""
-
 import os
 import sys
 

@@ -30,6 +30,26 @@ class Page(BaseModel, Generic[T]):
     total_pages: int
 
 
+SyncStatus = Literal["RUNNING", "SUCCESS", "PARTIAL", "FAILED"]
+
+
+class MetadataSyncReport(Report):
+    """One attempt. Duration is elapsed seconds, null while running."""
+
+    id: UUID
+    source_name: str
+    status: SyncStatus
+    started_at: datetime
+    completed_at: datetime | None
+    duration: float | None
+    feed_record_count: int
+    inserted: int
+    updated: int
+    unchanged: int
+    unresolved_count: int
+    error_summary: str | None
+
+
 class Run(Report):
     run_id: UUID
     target_id: UUID
@@ -103,6 +123,11 @@ class AMC(Report):
     source_name: str
     amc_name: str
     schemes: int
+    schemes_with_nav: int
+    nav_observations: int
+    latest_observation_date: date | None
+    metadata_completeness_percent: Decimal
+    distribution_percent: Decimal
 
 
 class SchemeMetadata(Report):
@@ -113,6 +138,67 @@ class SchemeMetadata(Report):
     category: str | None = None
     sub_category: str | None = None
     metadata_fetched_at: datetime | None = None
+
+
+class Scheme(SchemeMetadata):
+    source_name: str
+    source_identifier: str
+    scheme_name: str
+    metadata_fetched_at: datetime
+
+
+class CategoryCount(Report):
+    category: str | None
+    schemes: int
+
+
+class AMCDetail(AMC):
+    associated_schemes: Page[Scheme]
+    category_distribution: Page[CategoryCount]
+
+
+class ISINIssue(Report):
+    isin: str
+    schemes: int
+    distinct_amcs: int
+    within_amc: bool
+    across_amcs: bool
+    missing_amc: int
+
+
+class NamingIssue(Report):
+    comparison_key: str
+    spellings: int
+    first_label: str
+    last_label: str
+    case_variation: bool
+    whitespace_variation: bool
+
+
+class DataQuality(Report):
+    total_schemes: int
+    total_amcs: int
+    total_nav_observations: int
+    missing: dict[str, int]
+    blank: dict[str, int]
+    duplicate_provider_identifiers: int
+    duplicate_isins: Page[ISINIssue]
+    repeated_isins_within_amc: int
+    repeated_isins_across_amcs: int
+    amc_variations: Page[NamingIssue]
+    unlinked_nav: int
+    missing_nav_identifiers: int
+    negative_nav: int
+    nonfinite_nav: int
+    invalid_run_links: int
+    repeated_valuation_groups: int
+    repeated_retrievals: int
+    duplicate_snapshot_rows: int
+    failed_collection_runs: int
+    schemes_without_nav: int
+    latest_observation_date: date | None
+    coverage_percent: dict[str, Decimal | None]
+    indicators: list[str]
 
 
 class Price(SchemeMetadata):
@@ -128,6 +214,13 @@ class Price(SchemeMetadata):
 
 
 class Fund(SchemeMetadata):
+    current_nav: Decimal | None = None
+    current_observation_date: date | None = None
+    previous_nav: Decimal | None = None
+    absolute_change: Decimal | None = None
+    percentage_change: Decimal | None = None
+    as_of_date: date | None = None
+    exact_match: bool | None = None
     source_name: str
     source_identifier: str
     fund_name: str
@@ -311,6 +404,6 @@ class Overview(Report):
     circuit_activations_in_period: int | None = None
 
 
-Resource = Literal["targets", "runs", "analytics", "nav", "amcs", "scheduler", "workers", "providers"]
+Resource = Literal["targets", "runs", "analytics", "nav", "scheduler", "workers", "providers"]
 Detail = (Target | Run | Page[Target] | Page[Run] | Page[Reliability] | Page[Fund]
-          | Page[Price] | Page[AMC] | SchedulerReport | WorkerReport | ProviderReport)
+          | Page[Price] | SchedulerReport | WorkerReport | ProviderReport)

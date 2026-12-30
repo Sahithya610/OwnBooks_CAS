@@ -3,7 +3,7 @@
 Use the repository root and the project virtual environment. Confirm permission
 to use the provider's bulk feed under its current terms. Leave the scheduler
 off and run one collection at a time. The CLI requires the dedicated runtime
-role on ownbooks_scraping_test and the scheme metadata revision d49e0f1a2b53.
+role on ownbooks_scraping_test and the metadata sync revision e5af102b3c64.
 It runs the read-only recovery audit before either operation. It creates no tables.
 
 ## Reported zero NAV
@@ -41,7 +41,7 @@ Avoid automatic retries after an interruption or readback error. Inspect runs
 first. Manual jobs do not receive scheduled lease recovery. These retained
 rows can disqualify the database from tests requiring an empty database.
 
-## Enrich existing schemes
+## Synchronize schemes
 
 After the reviewed migration and runtime permissions are in place, use the
 same configured shell. No new NAV collection is required for existing codes.
@@ -51,20 +51,42 @@ same configured shell. No new NAV collection is required for existing codes.
 ```
 
 The command uses the latest complete daily feed, with no per-scheme requests.
-It only writes fund_schemes for MFNAV codes already observed. It uses the
+It writes fund_schemes and metadata_syncs only. New valid provider codes
+can enter the inventory before their first persisted price. It uses the
 provider's fund_house verbatim apart from surrounding whitespace and treats
 blank or placeholder values as absent. It never infers AMC identity from names.
 Review the unresolved list for historical codes absent today, conflicts,
 older snapshots or incomplete metadata. Duplicate identical metadata collapses
 to one candidate. Conflicting rows never replace existing metadata.
 
-Exit 0 means no unresolved observed codes. Exit 2 means the transaction
-committed with unresolved codes. Missing fund houses can still produce partial
-metadata with null AMC. Previously known fields survive missing values. Exit 1
+Exit 0 means no unresolved codes. Exit 2 means the transaction
+committed with unresolved codes. Missing fund houses prevent that row's update.
+Previously known fields survive missing values. Exit 1
 means the operation could not be confirmed. Inspect state before retrying.
 Unchanged metadata keeps its timestamps. metadata_fetched_at records the page
-retrieval time of the last material change. Run enrichment again after new
-schemes appear. This is a manual operation independent of the scheduler.
+retrieval time of the last material change. Different verified ISINs and
+conflicting category aliases require review. Absent codes remain intact.
+
+### Scheduled refresh
+
+Automatic refresh defaults off. After migration and grants, configure only
+the standalone scheduler with SCRAPING_METADATA_SYNC_ENABLED=true and
+optionally SCRAPING_METADATA_SYNC_INTERVAL_HOURS (1 through 8760, default 24).
+The first validated latest-date feed after the interval triggers a refresh.
+An explicit historical date never triggers it. No extra HTTP calls, job
+slots or ownership elections are needed. If collection is unavailable,
+refresh waits for the next valid feed. Metadata may commit independently
+of price persistence. The CLI remains the manual operator trigger. Avoid
+running it alongside collection because HTTP budgets are process-local.
+
+One background task at a time uses the existing scraping session factory.
+The manual and automatic paths take the same nonblocking transaction advisory
+lock. A short second transaction records RUNNING and reconciles abandoned
+attempts. Metadata and SUCCESS or PARTIAL commit together. Both outcomes
+start the interval. FAILED attempts can retry on the next feed. A crash
+can leave RUNNING until the next admitted attempt. Review metadata_syncs
+for timings, counts and reason summaries. The CLI lists individual unresolved
+codes. No public write endpoint is exposed.
 
 Use `/scraping/monitoring/amcs?source_name=MFNAV` for provider-reported names
 and counts, then pass an exact URL-encoded `amc_name` to the NAV report.

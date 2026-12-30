@@ -1,18 +1,15 @@
-"""HTTP registry tests using the existing in-memory SQLite test engine."""
+"""HTTP registry tests with one private in-memory SQLite database per test."""
 
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from app.api.scraping import registry_session
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from app.scraping.db import ScrapingBase as Base
-
-engine = create_engine("sqlite://")
-SessionLocal = sessionmaker(engine, autoflush=False, expire_on_commit=False)
 from app.main import app
 from app.scraping.models import ScrapeTarget
 
@@ -21,15 +18,23 @@ URL = "/scraping/targets"
 
 
 @pytest.fixture
-def client(monkeypatch):
-    monkeypatch.setenv("SCRAPING_ENABLED", "false")
-    if engine.url.get_backend_name() != "sqlite" or engine.url.database not in (None, "", ":memory:"):
-        pytest.skip("Registry API tests require the default in-memory SQLite test setup")
+def registry_sessions():
+    # SQLite memory databases belong to a connection. Sequential requests may
+    # use different TestClient worker threads but must see the same database.
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    try:
+        ScrapeTarget.__table__.create(engine)
+        yield sessionmaker(engine, autoflush=False, expire_on_commit=False)
+    finally:
+        engine.dispose()
 
-    # SQLite's memory database belongs to the TestClient worker thread.
+
+@pytest.fixture
+def client(monkeypatch, registry_sessions):
+    monkeypatch.setenv("SCRAPING_ENABLED", "false")
+
     def isolated_session():
-        Base.metadata.create_all(engine, tables=[ScrapeTarget.__table__])
-        with SessionLocal() as db:
+        with registry_sessions() as db:
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, registry_session, isolated_session)
@@ -84,8 +89,22 @@ def test_status_and_filters(client):
     assert client.patch(path, json={"is_active": "no"}).status_code == 422
 
 
-def test_stable_database_pagination(client):
-    rows = [register(client, f"https://example.org/{i}").json() for i in range(5)]
+@pytest.mark.parametrize("tie_timestamps", [False, True], ids=["as-created", "same-timestamp"])
+def test_stable_database_pagination(client, registry_sessions, tie_timestamps):
+    rows = []
+    for i in range(5):
+        response = register(client, f"https://example.org/{i}")
+        assert response.status_code == 201
+        rows.append(response.json())
+    if tie_timestamps:
+        # Reuse a real registration timestamp even if the requests crossed a second.
+        with registry_sessions.begin() as db:
+            targets = db.scalars(select(ScrapeTarget)).all()
+            assert len(targets) == len(rows)
+            for target in targets:
+                target.created_at = targets[0].created_at
+        rows = [client.get(f"{URL}/{row['id']}").json() for row in rows]
+        assert len({row["created_at"] for row in rows}) == 1
     expected = sorted(rows, key=lambda r: (r["created_at"], r["id"]))
     assert client.get(URL).json()["items"] == expected
     for page in (1, 2, 3, 4):
@@ -93,6 +112,7 @@ def test_stable_database_pagination(client):
         assert response.json() == dict(
             items=expected[(page-1)*2:page*2], total=5, page=page, page_size=2, total_pages=3,
         )
+        assert client.get(URL, params={"page": page, "page_size": 2}).json() == response.json()
     assert client.get(URL + "?page_size=100").status_code == 200
     for query in ("page=0", "page_size=0", "page_size=101", "is_active=bad"):
         assert client.get(URL + "?" + query).status_code == 422
@@ -107,11 +127,11 @@ def test_missing_and_invalid_targets(client):
         assert client.patch(path + "/status", json={"is_active": False}).status_code == code
 
 
-def test_database_failure_is_sanitized(client, monkeypatch):
+def test_database_failure_is_sanitized(client, monkeypatch, registry_sessions):
     def fail(*args, **kwargs):
         raise SQLAlchemyError("private SQL and credentials")
 
-    monkeypatch.setattr(SessionLocal.class_, "scalar", fail)
+    monkeypatch.setattr(registry_sessions.class_, "scalar", fail)
     response = client.get(URL)
     assert response.status_code == 500
     assert response.json() == {"detail": "Website registry operation failed"}

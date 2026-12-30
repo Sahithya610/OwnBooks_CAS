@@ -17,13 +17,19 @@ async def test_monitoring_postgres_reports(summary):
         with TestClient(app, raise_server_exceptions=False) as client:
             assert client.get("/scraping/monitoring").status_code == 200
             for report in ("analytics", "runs", "targets", "scheduler",
-                           "workers", "amcs", "nav?view=history", "nav?view=latest"):
+                           "workers", "amcs", "nav?view=history", "nav?view=latest",
+                           "schemes", "data-quality", "nav?granularity=daily", "nav?as_of_date=2026-12-28"):
                 response = client.get("/scraping/monitoring/" + report)
                 assert response.status_code == 200, report
                 if report == "targets":
                     assert response.json()["total"] == summary["rows"]["scrape_targets"]
                 if report == "nav?view=history":
                     assert response.json()["total"] == summary["rows"]["nav_observations"]
+                if report == "schemes":
+                    assert response.json()["total"] == summary["rows"]["fund_schemes"]
+                if report == "data-quality":
+                    assert response.json()["total_nav_observations"] == summary["rows"]["nav_observations"]
+                    assert response.json()["total_schemes"] == summary["rows"]["fund_schemes"]
             providers = client.get("/scraping/monitoring/providers")
             if providers.status_code == 503:
                 assert providers.json()["detail"] == "Provider telemetry unavailable"
