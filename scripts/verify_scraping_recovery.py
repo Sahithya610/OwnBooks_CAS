@@ -16,7 +16,8 @@ DATABASE = "ownbooks_scraping_test"
 BASE = "a16b7c8d9e20"
 RECOVERY = "b27c8d9e0f31"
 NAV = "c38d9e0f1a42"
-HEAD = "d49e0f1a2b53"
+SCHEMES = "d49e0f1a2b53"
+HEAD = "e5af102b3c64"
 TZ = "timestamp with time zone"
 CURRENT_COLUMNS = {**COLUMNS, "fund_schemes": [
     ["id", "uuid", True, ""],
@@ -30,6 +31,13 @@ CURRENT_COLUMNS = {**COLUMNS, "fund_schemes": [
     ["metadata_fetched_at", TZ, True, ""],
     ["created_at", TZ, True, "now()"],
     ["updated_at", TZ, True, "now()"],
+], "metadata_syncs": [
+    ["id", "uuid", True, ""], ["source_name", "character varying", True, ""],
+    ["started_at", TZ, True, ""], ["completed_at", TZ, False, ""],
+    ["status", "character varying", True, ""],
+    ["feed_record_count", "integer", True, ""], ["inserted", "integer", True, ""],
+    ["updated", "integer", True, ""], ["unchanged", "integer", True, ""],
+    ["unresolved_count", "integer", True, ""], ["error_summary", "character varying", False, ""],
 ]}
 AMC_INDEX = "CREATE INDEX ix_fund_schemes_amc_name ON public.fund_schemes (amc_name)"
 # Same format as the frozen inventory: name, format_type, attnotnull, default.
@@ -59,9 +67,11 @@ def recovery_inventory():
     revision = import_module("migrations_scraping.versions.b27c8d9e0f31_scraping_recovery")
     nav = import_module("migrations_scraping.versions.c38d9e0f1a42_nonnegative_nav")
     schemes = import_module("migrations_scraping.versions.d49e0f1a2b53_fund_schemes")
+    sync = import_module("migrations_scraping.versions.e5af102b3c64_metadata_sync")
     if ((revision.down_revision, revision.revision) != (BASE, RECOVERY)
             or (nav.down_revision, nav.revision) != (RECOVERY, NAV)
-            or (schemes.down_revision, schemes.revision) != (NAV, HEAD)):
+            or (schemes.down_revision, schemes.revision) != (NAV, SCHEMES)
+            or (sync.down_revision, sync.revision) != (SCHEMES, HEAD)):
         raise ValueError("Unexpected lineage")
     checks, indexes = {}, {}
     for statement in revision.UP:
@@ -244,6 +254,7 @@ def inspect_columns(conn, report, tables):
     if set(COLUMNS) != set(counts):
         raise ValueError("Incomplete frozen inventory")
     counts["fund_schemes"] = 11
+    counts["metadata_syncs"] = 11
     for table, original in CURRENT_COLUMNS.items():
         rows = conn.execute("""
             SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull,
@@ -274,6 +285,21 @@ def inspect_constraints(conn, report, tables, recovery):
                 for name, ddl in items.items()}
     expected.update({(table, name): ddl for name, (table, ddl) in recovery.items()})
     expected["fund_schemes", "fund_schemes_pkey"] = "PRIMARY KEY (id)"
+    expected["metadata_syncs", "metadata_syncs_pkey"] = "PRIMARY KEY (id)"
+    expected["metadata_syncs", "ck_metadata_sync_status"] = (
+        "CHECK (status IN ('RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED'))"
+    )
+    expected["metadata_syncs", "ck_metadata_sync_counts"] = (
+        "CHECK (feed_record_count >= 0 AND inserted >= 0 AND updated >= 0 "
+        "AND unchanged >= 0 AND unresolved_count >= 0)"
+    )
+    expected["metadata_syncs", "ck_metadata_sync_timestamps"] = (
+        "CHECK (completed_at IS NULL OR completed_at >= started_at)"
+    )
+    expected["metadata_syncs", "ck_metadata_sync_completion"] = (
+        "CHECK ((status = 'RUNNING' AND completed_at IS NULL) OR "
+        "(status IN ('SUCCESS', 'PARTIAL', 'FAILED') AND completed_at IS NOT NULL))"
+    )
     expected["fund_schemes", "uq_fund_scheme_source"] = "UNIQUE (source_name, source_identifier)"
     # Overlay the current revision without changing the frozen adoption inventory.
     del expected["nav_observations", "check_nav_positive"]

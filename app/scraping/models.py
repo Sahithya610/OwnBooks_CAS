@@ -197,3 +197,41 @@ class NAVObservation(ScrapingBase):
     source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     run: Mapped[ScrapeRun] = relationship(back_populates="nav_observations")
+
+
+class MetadataSync(ScrapingBase):
+    """One MFNAV metadata attempt, independent of price collection runs."""
+
+    __tablename__ = "metadata_syncs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('RUNNING', 'SUCCESS', 'PARTIAL', 'FAILED')",
+            name="ck_metadata_sync_status",
+        ),
+        CheckConstraint(
+            "feed_record_count >= 0 AND inserted >= 0 AND updated >= 0 "
+            "AND unchanged >= 0 AND unresolved_count >= 0",
+            name="ck_metadata_sync_counts",
+        ),
+        CheckConstraint(
+            "completed_at IS NULL OR completed_at >= started_at",
+            name="ck_metadata_sync_timestamps",
+        ),
+        CheckConstraint(
+            "(status = 'RUNNING' AND completed_at IS NULL) OR "
+            "(status IN ('SUCCESS', 'PARTIAL', 'FAILED') AND completed_at IS NOT NULL)",
+            name="ck_metadata_sync_completion",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    source_name: Mapped[str] = mapped_column(String)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String)
+    feed_record_count: Mapped[int] = mapped_column(default=0)
+    inserted: Mapped[int] = mapped_column(default=0)
+    updated: Mapped[int] = mapped_column(default=0)
+    unchanged: Mapped[int] = mapped_column(default=0)
+    unresolved_count: Mapped[int] = mapped_column(default=0)
+    error_summary: Mapped[str | None] = mapped_column(String)

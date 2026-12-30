@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.scraping import registry_session, router as registry_router
-from app.scraping import analytics, nav_freshness, monitoring_schemas as out
+from app.scraping import analytics, data_quality, nav_freshness, monitoring_schemas as out, scheme_queries
 from app.scraping.models import ScrapeRun, ScrapeTarget
 from app.scraping.registry import MAX_PAGE_SIZE
 from app.scraping.runtime_snapshot import STALE, read_snapshot
@@ -105,8 +105,7 @@ ALLOWED = {
     "targets": PAGES | {"target_id", "is_active", "domain"},
     "runs": PAGES | PERIOD | {"run_id", "target_id", "status", "scheduled_retries", "origin"},
     "analytics": PAGES | PERIOD | {"target_id"},
-    "nav": PAGES | NAV | {"status", "view", "amc_name"},
-    "amcs": PAGES | {"source_name"},
+    "nav": PAGES | NAV | PERIOD | {"resource", "status", "view", "amc_name", "granularity", "as_of_date"},
     "scheduler": set(),
     "workers": PAGES,
     "providers": PAGES | {"domain"},
@@ -181,15 +180,111 @@ def overview(request: Request, db: DB, now: Now, report: Period, paging: Paging,
     )
 
 
+financial = APIRouter(prefix="/scraping/monitoring", tags=["Scraping monitoring"])
+TextFilter = Annotated[str | None, Query(min_length=1, max_length=512)]
+SortOrder = Literal["asc", "desc"]
+
+
+def unique_result(page: dict, resource: str):
+    if not page["total"]:
+        raise HTTPException(404, f"{resource} not found")
+    if page["total"] > 1:
+        raise HTTPException(409, f"Ambiguous {resource} identity. Specify source_name or exact spelling.")
+    return page["items"][0]
+
+
+@financial.get("/schemes", response_model=out.Page[out.Scheme])
+def schemes(request: Request, db: DB, paging: Paging, source_name: TextFilter = None,
+            source_identifier: TextFilter = None, search: TextFilter = None,
+            isin: TextFilter = None, amc_name: TextFilter = None,
+            category: TextFilter = None, sub_category: TextFilter = None,
+            sort_by: Literal["scheme_name", "amc_name", "category", "source_identifier"] = "scheme_name",
+            sort_order: SortOrder = "asc"):
+    """Search scheme metadata. Provider and scheme code use exact equality."""
+    validate_keys(request, PAGES | {"source_name", "source_identifier", "search", "isin",
+                                    "amc_name", "category", "sub_category", "sort_by", "sort_order"})
+    return scheme_queries.schemes(db, *paging, source_name=source_name, source_identifier=source_identifier,
+                                  search=search, isin=isin, amc_name=amc_name, category=category,
+                                  sub_category=sub_category, sort_by=sort_by, sort_order=sort_order)
+
+
+@financial.get("/schemes/{source_identifier}", response_model=out.Scheme,
+               responses={404: {"description": "Missing scheme"}, 409: {"description": "Multiple providers"}})
+def scheme_detail(source_identifier: str, request: Request, db: DB, source_name: TextFilter = None):
+    validate_keys(request, {"source_name"})
+    if not source_identifier.strip() or len(source_identifier) > 512:
+        raise HTTPException(422, "Invalid scheme identifier")
+    return unique_result(scheme_queries.schemes(
+        db, 1, 1, source_name=source_name, source_identifier=source_identifier
+    ), "scheme")
+
+
+@financial.get("/amcs", response_model=out.Page[out.AMC])
+def amcs(request: Request, db: DB, paging: Paging, source_name: TextFilter = None,
+         amc_name: TextFilter = None, search: TextFilter = None,
+         sort_by: Literal["amc_name", "schemes", "nav_observations", "latest_observation_date"] = "amc_name",
+         sort_order: SortOrder = "asc"):
+    """Distribution uses the provider inventory before AMC filtering and pagination."""
+    validate_keys(request, PAGES | {"source_name", "amc_name", "search", "sort_by", "sort_order"})
+    return scheme_queries.amcs(db, *paging, source_name, amc_name, search, sort_by, sort_order)
+
+
+@financial.get("/amcs/{amc_name}", response_model=out.AMCDetail,
+               responses={404: {"description": "Missing AMC"}, 409: {"description": "Multiple providers"}})
+def amc_detail(amc_name: str, request: Request, db: DB, paging: Paging,
+               source_name: TextFilter = None, category_page: int = Query(1, ge=1, le=2147483647)):
+    """Exact provider spelling keeps potentially distinct AMC labels separate."""
+    validate_keys(request, PAGES | {"source_name", "category_page"})
+    if not amc_name.strip() or len(amc_name) > 512:
+        raise HTTPException(422, "Invalid AMC name")
+    summary = unique_result(scheme_queries.amcs(db, 1, 1, source_name, amc_name, exact=True), "AMC")
+    provider = summary["source_name"]
+    return dict(**summary, associated_schemes=scheme_queries.schemes(
+        db, *paging, source_name=provider, amc_name=amc_name, exact_amc=True
+    ), category_distribution=scheme_queries.categories(db, provider, amc_name, category_page, paging[1]))
+
+
+@financial.get("/metadata-syncs", response_model=out.Page[out.MetadataSyncReport],
+               summary="List metadata synchronization attempts",
+               responses={422: {"description": "Invalid monitoring filters or pagination"},
+                          503: {"description": "Scraping database unavailable"}})
+def metadata_syncs(request: Request, db: DB, paging: Paging, source_name: TextFilter = None,
+                   status: out.SyncStatus | None = None, start_date: date | None = None,
+                   end_date: date | None = None):
+    """Newest first. Source and status are exact matches. Both dates include the
+    entire UTC day of started_at. Duration is in seconds or null while running.
+    Error summaries expose only known messages and aggregate reason counts.
+    """
+    validate_keys(request, PAGES | {"source_name", "status", "start_date", "end_date"})
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(422, "Invalid synchronization date range")
+    return analytics.metadata_syncs(db, *paging, source_name, status, start_date, end_date)
+
+
+@financial.get("/data-quality", response_model=out.DataQuality)
+def quality(request: Request, db: DB, paging: Paging):
+    """Inventory-wide counts with independently paged ISIN and AMC review groups."""
+    validate_keys(request, PAGES)
+    return data_quality.report(db, *paging)
+
+
 @router.get("/monitoring/{resource}", response_model=out.Detail)
 def detail(resource: out.Resource, request: Request, db: DB, now: Now, paging: Paging,
            report: Period, filters: Filters, target_id: UUID | None = None, run_id: UUID | None = None,
            domain: str | None = Query(None, min_length=1, max_length=255),
            is_active: bool | None = None, status: out.Status | out.Freshness | None = None,
-           scheduled_retries: bool = False, origin: Literal["SCHEDULED", "LEGACY", "MANUAL"] | None = None,
-           view: Literal["latest", "history"] | None = None):
-    """Select one resource. A NAV source and identifier imply history unless status or view selects latest."""
+           scheduled_retries: bool | None = None, origin: Literal["SCHEDULED", "LEGACY", "MANUAL"] | None = None,
+           view: Literal["latest", "history"] | None = None,
+           granularity: Literal["raw", "daily"] | None = None, as_of_date: date | None = None):
+    """Select one resource. A NAV source and identifier imply history unless status or view selects latest.
+
+    NAV periods use the UTC valuation dates touched by the reporting window.
+    Explicit start_date and end_date narrow that range. A query resource, if supplied
+    for NAV, must match the path.
+    """
     validate_keys(request, ALLOWED[resource])
+    if resource == "runs" and scheduled_retries is None:
+        scheduled_retries = False
     if resource == "targets":
         if target_id is not None:
             validate_keys(request, {"target_id"})
@@ -218,14 +313,25 @@ def detail(resource: out.Resource, request: Request, db: DB, now: Now, paging: P
         return out.Page[out.Run](**analytics.runs(db, *paging, report.start, report.end,
                                                   target_id, status, scheduled_retries, origin))
 
-    if resource == "amcs":
-        return out.Page[out.AMC](**nav_freshness.amcs(db, *paging, filters["source"]))
-
     if resource == "nav":
-        if status and (view == "history" or status not in get_args(out.Freshness)):
+        if request.query_params.get("resource", "nav") != resource:
+            raise HTTPException(422, "Resource must match the NAV path")
+        if report.start is not None:
+            # Match overview's [start, end) UTC window for date-only valuations.
+            first = report.start.date()
+            last = (report.end - timedelta(microseconds=1)).date()
+            filters = dict(filters, start=max(first, filters["start"] or first),
+                           end=min(last, filters["end"] or last))
+        if as_of_date:
+            if view == "history" or granularity or status or filters["start"] or filters["end"]:
+                raise HTTPException(422, "As-of selects latest NAV without ranges, granularity or freshness")
+            return out.Page[out.Fund](**nav_freshness.latest(db, now, *paging, as_of_date=as_of_date, **filters))
+        if granularity and view == "latest":
+            raise HTTPException(422, "Granularity requires history")
+        if status and (view == "history" or granularity or status not in get_args(out.Freshness)):
             raise HTTPException(422, "Freshness status requires the latest NAV view")
-        if view == "history" or (view is None and not status and filters["source"] and filters["identifier"]):
-            return out.Page[out.Price](**nav_freshness.history(db, *paging, **filters))
+        if granularity or view == "history" or (view is None and not status and filters["source"] and filters["identifier"]):
+            return out.Page[out.Price](**nav_freshness.history(db, *paging, granularity=granularity or "raw", **filters))
         return out.Page[out.Fund](**nav_freshness.latest(db, now, *paging, freshness=status, **filters))
 
     if resource == "providers":
@@ -243,6 +349,7 @@ def detail(resource: out.Resource, request: Request, db: DB, now: Now, paging: P
 
 app = FastAPI(title="Scraping operations")
 app.include_router(registry_router)
+app.include_router(financial)
 app.include_router(router)
 
 

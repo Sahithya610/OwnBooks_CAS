@@ -75,7 +75,7 @@ def test_empty_and_unavailable(reports):
     assert report["providers"] is None
     assert http.get(BASE + "providers").status_code == 503
     assert http.get("/scraping/health").status_code == 503
-    for path in ("runs", "analytics", "targets", "nav?view=history", "nav?view=latest"):
+    for path in ("runs", "analytics", "targets", "nav?view=history", "nav?view=latest", "metadata-syncs"):
         assert http.get(BASE + path).json()["items"] == []
     for path in (f"runs?run_id={uuid4()}", f"targets?target_id={uuid4()}", f"runs?target_id={uuid4()}"):
         assert http.get(BASE + path).status_code == 404
@@ -136,6 +136,9 @@ def test_retry_and_worker_alerts(reports):
                      last_heartbeat_at=NOW-timedelta(minutes=3),
                      lease_expires_at=NOW-timedelta(seconds=5),
                      retry_deadline_at=NOW+timedelta(minutes=2))
+    unfiltered = http.get(BASE + "runs").json()
+    assert unfiltered["total"] == 2
+    assert http.get(BASE + "runs?scheduled_retries=false").json() == unfiltered
     assert http.get(BASE + "runs?scheduled_retries=true").json()["total"] == 1
     response = http.get(BASE + "workers")
     assert SECRET not in response.text and str(active.lease_token) not in response.text
@@ -150,7 +153,13 @@ def test_retry_and_worker_alerts(reports):
     "analytics?start=2026-12-01T00:00:00&end=2026-12-02T00:00:00",
     "nav?start_date=2026-12-30&end_date=2026-12-20", "runs?run_id=not-a-uuid",
     "runs?status=MISSING", "nav?status=FAILED", "nav?view=history&status=STALE",
-    "nav?view=unknown", "nav?period=7d", "nav?freshness=RECENT", "targets?status=SUCCESS",
+    "nav?view=unknown", "nav?period=invalid", "nav?freshness=RECENT", "targets?status=SUCCESS",
+    "nav?resource=runs", "nav?resource=nav&resource=nav", "nav?view=latest&view=latest",
+    "nav?view=latest&scheduled_retries=false", "nav?view=latest&scheduled_retries=true",
+    "nav?view=latest&origin=SCHEDULED", "nav?view=latest&page=1&page=1",
+    "nav?view=latest&page_size=10&page_size=10",
+    "nav?period=7d&period=7d", "nav?period=custom", "nav?source_identifier=a&source_identifier=b",
+    "nav?period=7d&as_of_date=2026-12-28", "runs?resource=runs", "nav?unknown=value",
     "runs?scheduled_retries=true&status=FAILED", "runs?scheduled_retries=true&origin=MANUAL",
     "runs?run_id=00000000-0000-0000-0000-000000000000&page=2",
     "targets?target_id=00000000-0000-0000-0000-000000000000&domain=example.org",
@@ -191,6 +200,25 @@ def test_database_exception_redacted(reports, monkeypatch):
     monkeypatch.setattr(api.analytics, "totals", broken)
     response = http.get(OVERVIEW)
     assert response.status_code == 503 and SECRET not in response.text
+    monkeypatch.setattr(api.analytics, "metadata_syncs", broken)
+    response = http.get(BASE + "metadata-syncs")
+    assert response.status_code == 503 and response.json() == {"detail": "Scraping database unavailable"}
+
+
+@pytest.mark.parametrize("query", [
+    "page=0", "page_size=101", "status=PENDING", "source_name=%20", "status=FAILED&status=SUCCESS",
+    "start_date=2026-02-30", "start_date=2026-12-30&end_date=2026-12-29", "sort_by=id",
+])
+def test_metadata_sync_filter_validation(reports, query):
+    assert reports[0].get(BASE + "metadata-syncs?" + query).status_code == 422
+
+
+def test_metadata_sync_summary_allowlist():
+    safe = "absent_from_latest_feed=2, isin_conflict=1"
+    for value in (None, "Interrupted", "Metadata refresh failed", safe):
+        assert api.analytics.sync_summary(value) == value
+    for value in (SECRET, safe + "\n" + SECRET, "isin_conflict=1, password=" + SECRET):
+        assert api.analytics.sync_summary(value) == "[redacted]"
 
 
 def calendar(**changes):
@@ -206,6 +234,33 @@ def test_calendar_skips_weekend_holiday_and_respects_publication():
     assert policy.calendar(monday+timedelta(hours=1))[1] == monday.date()
     assert policy.calendar(monday-timedelta(days=1))[1] == date(2026, 12, 24)
     assert policy.calendar(monday+timedelta(days=5)) is None
+
+
+@pytest.mark.parametrize("query,size", [
+    ("view=latest&page=1&page_size=5", 5),
+    ("resource=nav&view=latest&page=1&page_size=5", 5),
+    ("view=latest&page=1&page_size=10", 10),
+])
+def test_nav_latest_axis_scheme_filter(reports, query, size):
+    http, sessions, _ = reports
+    # Fixture-only codes. The same AMC has two schemes and a second provider reuses a code.
+    with sessions.begin() as db:
+        success = run(db, target(db), "SUCCESS", 1, 3)
+        for source, code in (("MFNAV", "001"), ("MFNAV", "002"), ("Other", "001")):
+            db.add(FundScheme(source_name=source, source_identifier=code, scheme_name="Axis fixture",
+                              amc_name="Axis Mutual Fund", metadata_fetched_at=NOW))
+            db.add(NAVObservation(scrape_run_id=success.id, fund_name="Axis fixture", source_name=source,
+                                  source_identifier=code, observation_date=NOW.date(),
+                                  closing_nav=Decimal("7.1234567890"), scraped_at=NOW))
+    url = BASE + "nav?" + query
+    result = http.get(url)
+    assert result.status_code == 200
+    assert result.json()["total"] == 3 and result.json()["page_size"] == size
+    filtered = http.get(url + "&source_name=MFNAV&source_identifier=001&amc_name=Axis%20Mutual%20Fund")
+    row, = filtered.json()["items"]
+    assert (row["source_name"], row["source_identifier"]) == ("MFNAV", "001")
+    assert row["observation_date"] == NOW.date().isoformat()
+    assert Decimal(row["closing_nav"]) == Decimal("7.1234567890")
 
 
 def test_nav_rank_history_and_freshness(reports, monkeypatch):
@@ -228,7 +283,9 @@ def test_nav_rank_history_and_freshness(reports, monkeypatch):
             db.add(FundScheme(source_name=source_name, source_identifier="a", scheme_name="Label",
                               amc_name=source_name + " AMC", metadata_fetched_at=NOW))
     assert http.get(BASE + "amcs?source_name=Feed").json()["items"] == [
-        {"source_name": "Feed", "amc_name": "Feed AMC", "schemes": 1}
+        {"source_name": "Feed", "amc_name": "Feed AMC", "schemes": 1,
+         "schemes_with_nav": 1, "nav_observations": 3, "latest_observation_date": "2026-12-29",
+         "distribution_percent": "100.00", "metadata_completeness_percent": "0.00"}
     ]
     for view, count in (("history", 3), ("latest", 1)):
         matched = http.get(BASE + "nav", params={"view": view, "amc_name": "Feed AMC"}).json()
@@ -236,6 +293,12 @@ def test_nav_rank_history_and_freshness(reports, monkeypatch):
         assert all(row["fund_name"] == "a" and row["scheme_name"] == "Label"
                    and row["amc_name"] == "Feed AMC" for row in matched["items"])
     assert http.get(BASE + "nav?view=history").json()["total"] == 5
+    assert http.get(BASE + "nav?view=latest&period=7d").json()["total"] == 2
+    assert http.get(BASE + "nav?period=all&view=history").json()["total"] == 5
+    window = "start=2026-12-28T00:00:00Z&end=2026-12-29T00:00:00Z"
+    assert http.get(BASE + "nav?granularity=raw&period=custom&" + window).json()["total"] == 2
+    assert http.get(BASE + "nav?view=latest&" + window).json()["total"] == 1
+    assert http.get(BASE + "nav?granularity=daily&period=7d&start_date=2026-12-29").json()["total"] == 1
     assert http.get(BASE + "nav?view=latest").json()["items"][0]["freshness"] == "AVAILABLE"
     monkeypatch.setenv("SCRAPING_NAV_POLICIES", json.dumps({"Feed": calendar(expected_funds={"d": "Fund D"})}))
     latest = http.get(BASE + "nav?view=latest&source_name=Feed").json()
@@ -300,6 +363,13 @@ def test_provider_filter_and_process_scope(reports, monkeypatch):
     assert http.get(BASE + "providers?domain=other.invalid").json()["providers"]["total"] == 0
 
 
+def test_shared_openapi_omits_scheduled_retries_default():
+    operation = api.app.openapi()["paths"][BASE + "{resource}"]["get"]
+    parameter, = [p for p in operation["parameters"] if p["name"] == "scheduled_retries"]
+    assert parameter["in"] == "query" and not parameter["required"]
+    assert parameter["schema"].get("default") is None
+
+
 def test_public_route_and_openapi_inventory():
     paths = {"/scraping/health", OVERVIEW, BASE + "{resource}"}
     routes = [r for r in api.router.routes if "GET" in r.methods]
@@ -310,7 +380,14 @@ def test_public_route_and_openapi_inventory():
         "/scraping/targets/{id}": {"get", "put"},
         "/scraping/targets/{id}/status": {"patch"},
     }
-    assert set(schema) == paths | set(registry)
+    financial = {BASE + path for path in ("schemes", "schemes/{source_identifier}", "amcs",
+                                           "amcs/{amc_name}", "data-quality", "metadata-syncs")}
+    operation = schema[BASE + "metadata-syncs"]["get"]
+    assert {param["name"] for param in operation["parameters"]} == {
+        "source_name", "status", "start_date", "end_date", "page", "page_size",
+    }
+    assert {"200", "422", "503"} <= operation["responses"].keys()
+    assert set(schema) == paths | set(registry) | financial
     for path, operations in schema.items():
         assert set(operations) == registry.get(path, {"get"})
         tag = "Website Registry" if path in registry else "Scraping monitoring"

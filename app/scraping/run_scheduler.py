@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import signal
+from datetime import timedelta
 
 from app.scraping.db import dispose_scraping_database, get_scraping_database
 
@@ -17,6 +18,44 @@ from app.scraping.scheduler_guard import OwnershipLost, SchedulerOwnershipGuard
 from app.scraping.worker import ScrapeWorker
 from app.scraping.monitoring import RecoveryEvent, process_events
 from app.scraping.runtime_snapshot import RuntimeMonitor
+
+
+class SnapshotSync:
+    """Coalesce validated latest-feed snapshots without blocking worker admission."""
+
+    def __init__(self, hours: int):
+        if not 1 <= hours <= 8760:
+            raise ValueError("Metadata sync interval must be 1 to 8760 hours")
+        self.interval = timedelta(hours=hours)
+        self.guard = None
+        self.task = None
+
+    def offer(self, rows):
+        if self.guard is None or not self.guard.is_owned or (self.task and not self.task.done()):
+            return
+        self.task = asyncio.create_task(self._refresh(rows), name="mfnav-metadata")
+
+    async def _refresh(self, rows):
+        try:
+            if self.guard is None or not self.guard.is_owned:
+                return
+            report = await asyncio.to_thread(self._write, rows, self.guard)
+            if report:
+                logging.info("MFNAV metadata inserted=%d updated=%d unchanged=%d unresolved=%d",
+                             report["inserted"], report["updated"], report["unchanged"],
+                             report["unresolved_count"])
+        except Exception:
+            logging.error("MFNAV metadata refresh unavailable. Review sync history and permissions.")
+
+    def _write(self, rows, guard):
+        from app.scraping.enrich_schemes import synchronize
+
+        return synchronize(get_scraping_database().sessions, rows, interval=self.interval, owner=guard)
+
+    async def drain(self):
+        self.guard = None
+        if self.task:
+            await asyncio.shield(self.task)
 
 
 def build_scheduler(
@@ -46,7 +85,7 @@ async def _acquire_guard(config: ScheduleConfig) -> SchedulerOwnershipGuard:
     return guard
 
 
-async def serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
+async def serve(scheduler: ScrapeScheduler, stop: asyncio.Event, *, sync: SnapshotSync | None = None) -> None:
     """Observe a single scheduler lifecycle without acquiring another database session."""
     monitor = RuntimeMonitor(scheduler)
     token = process_events.set(monitor.events)
@@ -55,7 +94,7 @@ async def serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
     try:
         if os.getenv("SCRAPING_MONITOR_DIR"):
             observer = asyncio.create_task(monitor.observe(), name="scraping-telemetry")
-        await _serve(scheduler, stop)
+        await _serve(scheduler, stop, sync=sync)
         failed = False
     finally:
         monitor.finished.set()
@@ -68,7 +107,7 @@ async def serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
             process_events.reset(token)
 
 
-async def _serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
+async def _serve(scheduler: ScrapeScheduler, stop: asyncio.Event, *, sync: SnapshotSync | None = None) -> None:
     """Keep the process lock through shutdown and exit on loss of the session."""
     guard = await _acquire_guard(scheduler.config)
     halt = asyncio.Event()
@@ -99,6 +138,8 @@ async def _serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
         if not scheduler.uses_factory(get_scraping_database().sessions):
             raise RuntimeError("Scheduler and advisory lock require the same scraping database")
         scheduler.bind_guard(guard, halt, stop)
+        if sync:
+            sync.guard = guard
         if stop.is_set():
             return
         monitor = watch(guard.monitor(), "scraping-ownership-monitor")
@@ -120,7 +161,13 @@ async def _serve(scheduler: ScrapeScheduler, stop: asyncio.Event) -> None:
         raise
     finally:
         try:
-            await scheduler.shutdown()
+            if sync:
+                sync.guard = None
+            try:
+                await scheduler.shutdown()
+            finally:
+                if sync:
+                    await sync.drain()
         except BaseException:
             if primary is None:
                 raise
@@ -152,7 +199,11 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
     try:
-        await serve(build_scheduler(build_registry()), stop)
+        if os.getenv("SCRAPING_METADATA_SYNC_ENABLED", "").strip().lower() in {"true", "1"}:
+            sync = SnapshotSync(int(os.getenv("SCRAPING_METADATA_SYNC_INTERVAL_HOURS", "24")))
+            await serve(build_scheduler(build_registry(on_snapshot=sync.offer)), stop, sync=sync)
+        else:
+            await serve(build_scheduler(build_registry()), stop)
     finally:
         dispose_scraping_database()
 

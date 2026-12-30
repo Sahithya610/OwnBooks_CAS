@@ -30,6 +30,7 @@ def test_all_models_are_registered():
         "fund_observations",
         "nav_observations",
         "fund_schemes",
+        "metadata_syncs",
     }
 
     actual_tables = set(Base.metadata.tables.keys())

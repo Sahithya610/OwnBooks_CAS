@@ -8,7 +8,8 @@ from app.scraping.db import ScrapingBase, ScrapingDatabase
 from app.scraping.settings import ScrapingSettings
 
 BASE_TABLES = frozenset({"scrape_targets", "scrape_runs", "fund_observations", "nav_observations"})
-TABLES = BASE_TABLES | {"fund_schemes"}
+SCHEME_TABLES = BASE_TABLES | {"fund_schemes"}
+TABLES = SCHEME_TABLES | {"metadata_syncs"}
 VERSION = "alembic_version_scraping"
 metadata = ScrapingBase.metadata
 if set(metadata.tables) != TABLES:
@@ -45,7 +46,7 @@ def online() -> None:
                 ).scalars()) if VERSION in existing else set()
                 expected = BASE_TABLES if revisions <= {
                     "a16b7c8d9e20", "b27c8d9e0f31", "c38d9e0f1a42"
-                } else TABLES
+                } else SCHEME_TABLES if revisions == {"d49e0f1a2b53"} else TABLES
                 if revisions and (existing - {VERSION} != expected or len(revisions) != 1):
                     raise RuntimeError("Inconsistent scraping history or incomplete table inventory")
                 command = getattr(context.config.cmd_opts, "cmd", None)

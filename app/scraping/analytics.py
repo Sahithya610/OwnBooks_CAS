@@ -1,6 +1,7 @@
 """Read-only SQL projections for runs, targets and job-level reporting."""
 
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, time, timedelta, timezone
 from typing import get_args
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -9,6 +10,7 @@ from sqlalchemy import and_, case, extract, func, select
 from sqlalchemy.orm import Session
 
 from app.scraping import monitoring_schemas as out
+from app.scraping.models import MetadataSync
 from app.scraping.models import NAVObservation as N, ScrapeRun as R, ScrapeTarget as T
 from app.scraping.monitoring import worker_label
 from app.scraping.retry_policy import Category
@@ -24,6 +26,18 @@ def paginate(db: Session, query, page: int, size: int, project=dict) -> dict:
     total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
     offset = (page - 1) * size
     rows = db.execute(query.limit(size).offset(offset)).mappings() if offset < total else ()
+    return page_of([project(row) for row in rows], page, size, total)
+
+
+def window_page(db: Session, query, page: int, size: int, project=dict) -> dict:
+    """Avoid running expensive grouped or ranked queries twice for nonempty pages."""
+    statement = query.add_columns(func.count().over().label("_matched")).limit(size).offset((page - 1) * size)
+    rows = [dict(row) for row in db.execute(statement).mappings()]
+    total = rows[0]["_matched"] if rows else 0
+    if not rows and page > 1:
+        total = db.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
+    for row in rows:
+        del row["_matched"]
     return page_of([project(row) for row in rows], page, size, total)
 
 
@@ -56,6 +70,40 @@ def bounds(column, start, end):
 
 def utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def sync_summary(value: str | None) -> str | None:
+    """Allow only the fixed labels and bounded reason counts emitted by synchronize()."""
+    if not value:
+        return None
+    if value in ("Interrupted", "Metadata refresh failed"):
+        return value
+    reason = (r"(?:invalid_metadata|conflicting_feed_rows|absent_from_latest_feed|"
+              r"isin_conflict|older_snapshot|missing_fund_house)=[1-9][0-9]{0,9}")
+    if len(value) <= 256 and re.fullmatch(reason + r"(?:, " + reason + r"){0,5}", value):
+        return value
+    return "[redacted]"
+
+
+def metadata_syncs(db: Session, page: int, size: int, source_name: str | None,
+                   status: out.SyncStatus | None, start_date: date | None, end_date: date | None):
+    """Filter by inclusive UTC start dates, keeping the timestamp column indexable."""
+    start = datetime.combine(start_date, time.min, timezone.utc) if start_date else None
+    end = (datetime.combine(end_date + timedelta(days=1), time.min, timezone.utc)
+           if end_date and end_date < date.max else None)
+    query = select(MetadataSync.__table__).where(*bounds(MetadataSync.started_at, start, end))
+    if source_name:
+        query = query.where(MetadataSync.source_name == source_name)
+    if status:
+        query = query.where(MetadataSync.status == status)
+
+    def project(row):
+        completed = row["completed_at"]
+        duration = (utc(completed) - utc(row["started_at"])).total_seconds() if completed else None
+        return dict(row, duration=duration, error_summary=sync_summary(row["error_summary"]))
+
+    return paginate(db, query.order_by(MetadataSync.started_at.desc(), MetadataSync.id.desc()),
+                    page, size, project)
 
 
 def category(value):

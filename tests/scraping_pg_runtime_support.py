@@ -34,8 +34,9 @@ from scripts.verify_scraping_recovery import audit
 
 
 DATABASE = "ownbooks_scraping_test"
-HEAD = "d49e0f1a2b53"
-TABLES = ("scrape_targets", "scrape_runs", "fund_observations", "nav_observations", "fund_schemes")
+HEAD = "e5af102b3c64"
+TABLES = ("scrape_targets", "scrape_runs", "fund_observations", "nav_observations", "fund_schemes",
+          "metadata_syncs")
 LOCKS = """
     SELECT l.pid FROM pg_catalog.pg_locks l,
       (SELECT pg_catalog.hashtextextended('ownbooks:scraping:scheduler',0) AS k) AS lock_key
@@ -114,7 +115,8 @@ def preflight(config):
                       AND c.relkind='r' AND c.relname<>'alembic_version_scraping'
                       AND (NOT has_table_privilege(c.oid,'INSERT')
                         OR NOT has_table_privilege(c.oid,'UPDATE')
-                        OR NOT has_table_privilege(c.oid,'DELETE')
+                        OR (c.relname NOT IN ('fund_schemes','metadata_syncs')
+                            AND NOT has_table_privilege(c.oid,'DELETE'))
                         OR EXISTS (SELECT FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal)
                         OR c.relhasrules OR c.relrowsecurity)),
                     rolsuper, has_function_privilege('pg_catalog.pg_terminate_backend(integer,bigint)', 'EXECUTE')
@@ -329,9 +331,11 @@ class Ledger:
                 and enabled("SCRAPING_ALLOW_GLOBAL_RECOVERY_TESTS"), "Broad recovery forbidden")
         self.check_clients()
         _session.execute(text("LOCK TABLE public.scrape_targets, public.scrape_runs, "
-                              "public.fund_observations, public.nav_observations, public.fund_schemes "
+                              "public.fund_observations, public.nav_observations, public.fund_schemes, "
+                              "public.metadata_syncs "
                               "IN SHARE ROW EXCLUSIVE MODE NOWAIT"))
-        require(not _session.scalar(text("SELECT EXISTS (SELECT 1 FROM public.fund_schemes)")),
+        require(not _session.scalar(text("SELECT EXISTS (SELECT 1 FROM public.fund_schemes "
+                                         "UNION ALL SELECT 1 FROM public.metadata_syncs)")),
                 "Existing scheme metadata detected")
         for model, allowed in ((ScrapeTarget, self.targets), (ScrapeRun, self.runs),
                                (FundObservation, self.observations), (NAVObservation, self.observations)):
