@@ -36,14 +36,13 @@ adapter for real traffic.
 
 `compose.yaml` starts PostgreSQL and the API. It requires `DATABASE_URL`,
 `POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` in the local Compose
-environment. The API service only forwards `DATABASE_URL` and disables the
-scheduler; persistence and database NAV reference selection default off.
-Apply migrations before enabling database-backed processing:
+environment. The API disables persistent uploads, scraping and embedded
+scheduling. Reference selection defaults to CSV. The one-shot `cas-migrate`
+service upgrades the database before the API starts. See the
+[Docker deployment guide](docker.md) for upgrade precautions and optional scraping.
 
 ```sh
 docker compose build
-docker compose up -d db
-docker compose run --rm api alembic upgrade head
 docker compose up -d --wait
 ```
 

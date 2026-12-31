@@ -1,34 +1,65 @@
+x-cas-image: &cas-image
+  image: ${OWNBOOKS_IMAGE:-ownbooks-cas:1.2}
+  pull_policy: never
+
 services:
   api:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: ownbooks-cas:1.2
-    container_name: ownbooks-cas
+    <<: *cas-image
+    build: .
+    container_name: ${CAS_CONTAINER_NAME:-ownbooks-cas}
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${CAS_PORT:-8000}:8000"
     environment:
-      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       CAS_SCHEDULER_ENABLED: "false"
+      SCRAPING_ENABLED: "false"
+      PERSISTENT_UPLOADS_ENABLED: "false"
+      ARBITRAGE_REFERENCE_SOURCE:
+      MAX_PDF_UPLOAD_SIZE_BYTES: ${MAX_PDF_UPLOAD_SIZE_BYTES:-10485760}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    networks: [cas-db, cas-http]
     depends_on:
       db:
         condition: service_healthy
+      cas-migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
+    stop_grace_period: 60s
+
+  cas-migrate:
+    <<: *cas-image
+    command: ["python", "-m", "scripts.compose_migrate", "cas"]
+    environment:
+      DATABASE_URL: ${CAS_MIGRATION_DATABASE_URL:-${DATABASE_URL:?Set DATABASE_URL}}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    networks: [cas-db]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
 
   db:
     image: postgres:16
     environment:
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    networks: [cas-db]
     volumes:
       - postgres_data:/var/lib/postgresql/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
+
+networks:
+  cas-db:
+    internal: true
+  cas-http:
 
 volumes:
   postgres_data:

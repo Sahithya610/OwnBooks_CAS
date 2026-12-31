@@ -10,7 +10,7 @@ def include_cas_object(obj, name, type_, reflected, compare_to):
     table = obj if type_ == "table" else getattr(obj, "table", None)
     return getattr(table, "name", None) not in {
         "scrape_targets", "scrape_runs", "fund_observations", "nav_observations",
-        "alembic_version_scraping",
+        "fund_schemes", "metadata_syncs", "alembic_version_scraping",
     }
 
 

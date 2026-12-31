@@ -31,6 +31,7 @@ instruction to deploy without approval.
   cannot distinguish two different clusters with identically named databases.
 * SCRAPING_ENABLED defaults to false. The API returns 503 on registry routes
   while disabled. True validates the scraping configuration at API startup.
+  The standalone scheduler also requires `SCRAPING_SCHEDULER_ENABLED=true`.
   Explicit scheduler and migration commands always require scraping settings.
   Use the same server, port, name and schema for the API and scheduler.
 * Separate inspection, migration and runtime credentials. Inspection requires

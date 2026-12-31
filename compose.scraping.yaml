@@ -1,0 +1,101 @@
+# Add with -f compose.yaml -f compose.scraping.yaml after building api.
+x-scraping-image: &scraping-image
+  image: ${OWNBOOKS_IMAGE:-ownbooks-cas:1.2}
+  pull_policy: never
+
+x-scraping-env: &scraping-env
+  SCRAPING_DATABASE_URL: ${SCRAPING_DATABASE_URL:?Set SCRAPING_DATABASE_URL}
+  SCRAPING_ENVIRONMENT: ${SCRAPING_ENVIRONMENT:?Set SCRAPING_ENVIRONMENT}
+  SCRAPING_EXPECTED_DATABASE: ${SCRAPING_EXPECTED_DATABASE:?Set SCRAPING_EXPECTED_DATABASE}
+  SCRAPING_MONITOR_DIR: /run/ownbooks/scraping
+
+x-ready: &ready
+  scraping-db:
+    condition: service_healthy
+  scraping-migrate:
+    condition: service_completed_successfully
+
+services:
+  scraping-db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${SCRAPING_POSTGRES_USER:?Set SCRAPING_POSTGRES_USER}
+      POSTGRES_PASSWORD: ${SCRAPING_POSTGRES_PASSWORD:?Set SCRAPING_POSTGRES_PASSWORD}
+      POSTGRES_DB: ${SCRAPING_EXPECTED_DATABASE:?Set SCRAPING_EXPECTED_DATABASE}
+    networks: [scraping-db]
+    volumes:
+      - scraping_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  scraping-migrate:
+    <<: *scraping-image
+    command: ["python", "-m", "scripts.compose_migrate", "scraping"]
+    environment:
+      <<: *scraping-env
+      SCRAPING_DATABASE_URL: ${SCRAPING_MIGRATION_DATABASE_URL:-${SCRAPING_DATABASE_URL:?Set SCRAPING_DATABASE_URL}}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    networks: [scraping-db]
+    depends_on:
+      scraping-db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  scraping-api:
+    <<: *scraping-image
+    command: ["uvicorn", "app.api.scraping_monitoring:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "127.0.0.1:${SCRAPING_PORT:-8001}:8001"
+    environment:
+      <<: *scraping-env
+      SCRAPING_ENABLED: ${SCRAPING_ENABLED:-false}
+      SCRAPING_NAV_POLICIES:
+    depends_on: *ready
+    networks: [scraping-db, scraping-http]
+    volumes:
+      - scraping_monitor:/run/ownbooks/scraping:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+  nav-scheduler:
+    <<: *scraping-image
+    profiles: [scheduler]
+    command: ["python", "-m", "app.scraping.run_scheduler"]
+    environment:
+      <<: *scraping-env
+      SCRAPING_SCHEDULER_ENABLED: ${SCRAPING_SCHEDULER_ENABLED:-false}
+      SCRAPING_METADATA_SYNC_ENABLED: ${SCRAPING_METADATA_SYNC_ENABLED:-false}
+      SCRAPING_METADATA_SYNC_INTERVAL_HOURS: ${SCRAPING_METADATA_SYNC_INTERVAL_HOURS:-24}
+    depends_on: *ready
+    networks: [scraping-db, provider]
+    volumes:
+      - scraping_monitor:/run/ownbooks/scraping
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scraping.scheduler_health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    stop_grace_period: 90s
+    restart: "on-failure:3"
+
+networks:
+  scraping-db:
+    internal: true
+  scraping-http:
+  provider:
+
+volumes:
+  scraping_data:
+  scraping_monitor:

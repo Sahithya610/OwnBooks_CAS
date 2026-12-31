@@ -103,17 +103,15 @@ jobs:
       - name: Build Docker image
         run: docker compose build
 
-      - name: Start PostgreSQL
-        run: docker compose up -d --wait --wait-timeout 120 db
-
-      - name: Apply database migrations
-        run: docker compose run --rm api alembic upgrade head
-
-      - name: Verify migration revision
-        run: docker compose run --rm api alembic current
-
-      - name: Start application
+      - name: Start CAS through its migration dependency
         run: docker compose up -d --wait --wait-timeout 120
+
+      - name: Verify CAS schema and synthetic upload
+        run: |
+          docker compose exec -T api python -m pip check
+          docker compose exec -T api alembic check
+          curl -fsS -F file=@data/synthetic_cas/cas_demo.pdf http://127.0.0.1:8000/reports/upload |
+            python -c 'import json, sys; r = json.load(sys.stdin); assert r["status"] == "COMPLETED" and len(r["schemes"]) == 2'
 
       - name: Check container status
         run: docker compose ps
@@ -137,10 +135,40 @@ jobs:
           curl --fail --silent --show-error \
             http://127.0.0.1:8000/docs > /dev/null
 
+      - name: Configure isolated scraping services
+        run: |
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "SCRAPING_POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
+          echo "SCRAPING_DATABASE_URL=postgresql+psycopg://nav_ci:$password@scraping-db:5432/nav_ci" >> "$GITHUB_ENV"
+          echo "SCRAPING_POSTGRES_USER=nav_ci" >> "$GITHUB_ENV"
+          echo "SCRAPING_EXPECTED_DATABASE=nav_ci" >> "$GITHUB_ENV"
+          echo "SCRAPING_ENVIRONMENT=development" >> "$GITHUB_ENV"
+          echo "SCRAPING_ENABLED=true" >> "$GITHUB_ENV"
+          echo "COMPOSE_FILE=compose.yaml:compose.scraping.yaml:tests/compose.offline.yaml" >> "$GITHUB_ENV"
+
+      - name: Verify monitoring without scheduling
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T scraping-api alembic -c alembic_scraping.ini check
+          curl -fsS http://127.0.0.1:8001/health
+          curl -fsS http://127.0.0.1:8001/scraping/targets |
+            python -c 'import json, sys; assert json.load(sys.stdin)["total"] == 0'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/scraping/health)" = 503
+
+      - name: Verify scheduler telemetry on an empty registry without egress
+        env:
+          SCRAPING_SCHEDULER_ENABLED: "true"
+        run: |
+          docker compose --profile scheduler up -d --wait --wait-timeout 120
+          curl -fsS http://127.0.0.1:8001/scraping/health
+          docker compose --profile scheduler stop nav-scheduler
+          curl -fsS http://127.0.0.1:8001/health
+
       - name: Show container logs
         if: always()
-        run: docker compose logs --no-color
+        run: docker compose --profile scheduler logs --no-color
 
       - name: Clean up containers
         if: always()
-        run: docker compose down -v --remove-orphans
+        run: docker compose --profile scheduler down -v --remove-orphans

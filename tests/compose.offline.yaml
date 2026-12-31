@@ -1,0 +1,4 @@
+# Test-only override. Keep the scheduler on private networks even when enabled.
+networks:
+  provider:
+    internal: true

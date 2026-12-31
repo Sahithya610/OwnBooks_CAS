@@ -194,6 +194,8 @@ async def _serve(scheduler: ScrapeScheduler, stop: asyncio.Event, *, sync: Snaps
 
 
 async def main() -> None:
+    if os.getenv("SCRAPING_SCHEDULER_ENABLED", "false").strip().lower() not in {"true", "1"}:
+        raise SystemExit("NAV scheduler disabled. Set SCRAPING_SCHEDULER_ENABLED=true to opt in.")
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -4,6 +4,7 @@ OwnBooks accepts Consolidated Account Statement (CAS) PDFs and extracts scheme h
 
 ## Integration documentation
 
+- [Docker deployment](docs/docker.md) covers CAS, independent scraping storage, monitoring and optional NAV scheduling.
 - [HTTP API contract](docs/API.md): endpoints, multipart fields, JSON structure, status codes, and examples.
 - [Architecture and integration status](docs/architecture.md): implemented/partial/pending features, module ownership, Member 2 and Member 3 interfaces, deployment requirements, and idempotency limitations.
 

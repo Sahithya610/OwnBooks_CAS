@@ -353,6 +353,12 @@ app.include_router(financial)
 app.include_router(router)
 
 
+@app.get("/health", include_in_schema=False)
+def api_health():
+    """HTTP liveness independent of the optional scheduler and its telemetry."""
+    return {"status": "alive"}
+
+
 @app.exception_handler(StarletteHTTPException)
 async def http_error(request, exc):
     if request.url.path == "/scraping/health" and exc.status_code == 503:
