@@ -40,7 +40,11 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-acc
 FROM runtime AS test
 USER root
 COPY requirements-dev.txt .
-RUN --mount=type=cache,target=/root/.cache/pip python -m pip install --no-compile --require-hashes --only-binary=:all: -r requirements-dev.txt && python -m pip check
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip install --no-compile --require-hashes --only-binary=:all: -r requirements-dev.txt && python -m pip check && python -m pip uninstall -y pip
 USER appuser
 
+# pip vendors a subset of setuptools. Neither final image installs packages.
 FROM runtime AS production
+USER root
+RUN python -m pip uninstall -y pip
+USER appuser

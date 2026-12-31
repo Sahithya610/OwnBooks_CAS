@@ -117,7 +117,8 @@ jobs:
 
       - name: Verify CAS schema and synthetic upload
         run: |
-          docker compose exec -T api python -m pip check
+          # Both Docker targets run pip check before removing the installer.
+          docker compose exec -T api python -c 'import importlib.util; assert importlib.util.find_spec("pip") is None'
           docker compose exec -T api alembic check
           curl -fsS -F file=@data/synthetic_cas/cas_demo.pdf http://127.0.0.1:8000/reports/upload |
             python -c 'import json, sys; r = json.load(sys.stdin); assert r["status"] == "COMPLETED" and len(r["schemes"]) == 2'
@@ -211,7 +212,12 @@ jobs:
         run: docker build --target "${{ matrix.target }}" -t ownbooks:scan .
       - name: Audit installed Python distributions
         run: |
-          docker run --rm --network none ownbooks:scan python -m pip list --format freeze > "$RUNNER_TEMP/packages.txt"
+          docker run --rm -i --network none ownbooks:scan python - > "$RUNNER_TEMP/packages.txt" <<'PY'
+          from importlib.metadata import distributions
+          for package in distributions():
+              print(f"{package.name}=={package.version}")
+          PY
+          test -s "$RUNNER_TEMP/packages.txt"
           pipx run --spec pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/packages.txt"
       - name: Scan all severities and block high or critical findings
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
