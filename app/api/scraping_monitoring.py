@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.scraping import registry_session, router as registry_router
+from app.api.scraping_access import monitoring_access
 from app.scraping import analytics, data_quality, nav_freshness, monitoring_schemas as out, scheme_queries
 from app.scraping.models import ScrapeRun, ScrapeTarget
 from app.scraping.registry import MAX_PAGE_SIZE
@@ -349,8 +350,8 @@ def detail(resource: out.Resource, request: Request, db: DB, now: Now, paging: P
 
 app = FastAPI(title="Scraping operations")
 app.include_router(registry_router)
-app.include_router(financial)
-app.include_router(router)
+app.include_router(financial, dependencies=[Depends(monitoring_access)])
+app.include_router(router, dependencies=[Depends(monitoring_access)])
 
 
 @app.get("/health", include_in_schema=False)

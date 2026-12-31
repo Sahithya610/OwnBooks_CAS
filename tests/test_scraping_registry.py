@@ -10,6 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.scraping import registry_session
+from app.api.scraping_access import ScrapingAccess, trusted_scraping_access
 from app.main import app
 from app.scraping.models import ScrapeTarget
 
@@ -38,6 +39,8 @@ def client(monkeypatch, registry_sessions):
             yield db
 
     monkeypatch.setitem(app.dependency_overrides, registry_session, isolated_session)
+    monkeypatch.setitem(app.dependency_overrides, trusted_scraping_access,
+                        lambda: ScrapingAccess(monitor=True, administer_registry=True))
     with TestClient(app) as http:
         yield http
 

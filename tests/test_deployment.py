@@ -26,7 +26,7 @@ def test_monitor_liveness_does_not_require_scheduler(monkeypatch):
     monkeypatch.setenv("SCRAPING_ENABLED", "false")
     with TestClient(app) as client:
         assert client.get("/health").json() == {"status": "alive"}
-        assert client.get("/scraping/health").status_code == 503
+        assert client.get("/scraping/health").status_code == 401
 
 
 def test_scheduler_probe_requires_ownership_and_workers(monkeypatch):
@@ -54,6 +54,6 @@ def test_automatic_migrations_reject_wrong_destination(monkeypatch, target, host
     monkeypatch.setenv("SCRAPING_EXPECTED_DATABASE", name)
     key = "DATABASE_URL" if target == "cas" else "SCRAPING_DATABASE_URL"
     monkeypatch.setenv(key, f"postgresql+psycopg://test@{host}:5432/{name}")
-    monkeypatch.setattr(compose_migrate.os, "execlp", lambda *args: pytest.fail("unexpected DDL"))
+    monkeypatch.setattr(compose_migrate.command, "upgrade", lambda *args: pytest.fail("unexpected DDL"))
     with pytest.raises(SystemExit, match="Expected"):
         compose_migrate.main(target)

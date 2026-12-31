@@ -4,6 +4,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.scraping_monitoring import app
+from app.api.scraping_access import ScrapingAccess, trusted_scraping_access
 from app.scraping.db import dispose_scraping_database
 from app.scraping.settings import scraping_enabled
 from tests.scraping_pg_runtime_support import Level, runtime
@@ -14,7 +15,9 @@ async def test_monitoring_postgres_reports(summary):
     if not scraping_enabled():
         pytest.skip("Enable SCRAPING_ENABLED for the standalone monitoring API")
     try:
-        with TestClient(app, raise_server_exceptions=False) as client:
+        with pytest.MonkeyPatch.context() as patch, TestClient(app, raise_server_exceptions=False) as client:
+            patch.setitem(app.dependency_overrides, trusted_scraping_access,
+                          lambda: ScrapingAccess(monitor=True))
             assert client.get("/scraping/monitoring").status_code == 200
             for report in ("analytics", "runs", "targets", "scheduler",
                            "workers", "amcs", "nav?view=history", "nav?view=latest",

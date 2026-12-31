@@ -3,9 +3,10 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.scraping_access import registry_access
 from app.scraping.registry import MAX_PAGE_SIZE, DuplicateURL, TargetNotFound, WebsiteRegistry
 from app.scraping.schemas import (
     ScrapeTargetCreate, ScrapeTargetListResponse, ScrapeTargetResponse,
@@ -13,17 +14,18 @@ from app.scraping.schemas import (
 )
 
 
-router = APIRouter(prefix="/scraping/targets", tags=["Website Registry"])
+router = APIRouter(prefix="/scraping/targets", tags=["Website Registry"],
+                   dependencies=[Depends(registry_access, scope="function")])
 
 
-def registry_session():
+def registry_session(request: Request):
     from app.scraping.db import get_scraping_db
     from app.scraping.settings import ScrapingConfigurationError, scraping_enabled
 
     if not scraping_enabled():
         raise HTTPException(503, "Website scraping is disabled")
     try:
-        yield from get_scraping_db()
+        yield from get_scraping_db(writer=request.method in {"POST", "PUT", "PATCH"})
     except ScrapingConfigurationError:
         raise HTTPException(503, "Scraping database unavailable") from None
 

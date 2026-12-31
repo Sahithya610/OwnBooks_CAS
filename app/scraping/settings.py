@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass, field
 
 from sqlalchemy.engine import URL, make_url
+from app.compose_database import database_url
 
 TEST_RUNTIME_ROLE = "ownbooks_scraping_runtime_test"
 TEST_RUNTIME_HOST = "127.0.0.1"
@@ -26,11 +27,12 @@ class ScrapingSettings:
     url: URL = field(repr=False)
     expected: str
     environment: str
+    writer: bool = False
 
     @classmethod
-    def load_runtime(cls) -> "ScrapingSettings":
+    def load_runtime(cls, *, writer: bool = False) -> "ScrapingSettings":
         """Pin local runtime credentials independently of inspection and DDL roles."""
-        config = cls.load()
+        config = cls.load(writer=writer)
         if config.environment == "test" and (
             config.url.host != TEST_RUNTIME_HOST or config.url.username != TEST_RUNTIME_ROLE
         ):
@@ -38,8 +40,13 @@ class ScrapingSettings:
         return config
 
     @classmethod
-    def load(cls) -> "ScrapingSettings":
+    def load(cls, *, writer: bool = False) -> "ScrapingSettings":
         raw = os.getenv("SCRAPING_DATABASE_URL")
+        role = os.getenv("SCRAPING_DB_ROLE")
+        if role:
+            if writer and role != "nav_monitor":
+                raise ScrapingConfigurationError("Registry credentials unavailable")
+            raw = database_url("nav_registry" if writer else role).render_as_string(hide_password=False)
         if not raw:
             raise ScrapingConfigurationError("SCRAPING_DATABASE_URL is required for scraping")
         profile = os.getenv("SCRAPING_ENVIRONMENT", "test")
@@ -70,4 +77,4 @@ class ScrapingSettings:
             valid = False
         if not valid:
             raise ScrapingConfigurationError("Invalid or protected scraping database destination")
-        return cls(url, expected, profile)
+        return cls(url, expected, profile, writer)

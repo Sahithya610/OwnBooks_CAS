@@ -6,11 +6,14 @@ services:
   api:
     <<: *cas-image
     build: .
+    secrets: [cas_runtime]
     container_name: ${CAS_CONTAINER_NAME:-ownbooks-cas}
     ports:
       - "127.0.0.1:${CAS_PORT:-8000}:8000"
     environment:
-      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      CAS_DB_ROLE: cas_runtime
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      CAS_SSLMODE: ${CAS_SSLMODE:-prefer}
       CAS_SCHEDULER_ENABLED: "false"
       SCRAPING_ENABLED: "false"
       PERSISTENT_UPLOADS_ENABLED: "false"
@@ -28,12 +31,16 @@ services:
 
   cas-migrate:
     <<: *cas-image
+    secrets: [cas_migrate]
     command: ["python", "-m", "scripts.compose_migrate", "cas"]
     environment:
-      DATABASE_URL: ${CAS_MIGRATION_DATABASE_URL:-${DATABASE_URL:?Set DATABASE_URL}}
+      CAS_DB_ROLE: cas_migrate
+      CAS_SSLMODE: ${CAS_SSLMODE:-prefer}
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
     networks: [cas-db]
     depends_on:
+      cas-roles:
+        condition: service_completed_successfully
       db:
         condition: service_healthy
     healthcheck:
@@ -42,9 +49,10 @@ services:
 
   db:
     image: postgres:16
+    secrets: [cas_admin]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD_FILE: /run/secrets/cas_admin
       POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
     networks: [cas-db]
     volumes:
@@ -56,6 +64,23 @@ services:
       timeout: 5s
       retries: 12
 
+  cas-roles:
+    <<: *cas-image
+    command: ["python", "-m", "scripts.database_roles", "cas"]
+    secrets: [cas_admin, cas_migrate, cas_runtime, cas_monitor]
+    environment:
+      CAS_SSLMODE: ${CAS_SSLMODE:-prefer}
+      ADMIN_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      ADOPT_EXISTING_TABLES: ${CAS_ADOPT_EXISTING_TABLES:-false}
+    networks: [cas-db]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+
 networks:
   cas-db:
     internal: true
@@ -63,3 +88,13 @@ networks:
 
 volumes:
   postgres_data:
+
+secrets:
+  cas_admin:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/cas_admin
+  cas_migrate:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/cas_migrate
+  cas_runtime:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/cas_runtime
+  cas_monitor:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/cas_monitor

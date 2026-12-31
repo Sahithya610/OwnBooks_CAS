@@ -7,8 +7,12 @@
 
 The standalone application uses the existing scraping feature gate and guarded scraping sessions.
 It imports no CAS application or CAS session and starts no scheduler. Keep it on
-a trusted interface. The feature gate is not user authentication. Access control
-for a shared installation belongs to the host application.
+a trusted interface. Both router mounts default to denied access. Install the
+[trusted PMS authorization dependency](PMS_INTEGRATION_GUIDE.md#scraping-authorization)
+before using the protected examples below. Without it all registry and monitoring
+requests receive 401. Only GET /health is a public scraping liveness probe.
+Docker maps the monitoring application to port 8001. The examples below use
+port 8010 for the separate local process.
 
 ## Configuration
 

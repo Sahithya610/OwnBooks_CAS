@@ -34,9 +34,7 @@ adapter for real traffic.
 
 ## Docker setup
 
-`compose.yaml` starts PostgreSQL and the API. It requires `DATABASE_URL`,
-`POSTGRES_USER`, `POSTGRES_PASSWORD` and `POSTGRES_DB` in the local Compose
-environment. The API disables persistent uploads, scraping and embedded
+`compose.yaml` starts PostgreSQL and the API. It requires `POSTGRES_USER`, `POSTGRES_DB` and the dedicated password files described in the Docker guide. The API disables persistent uploads, scraping and embedded
 scheduling. Reference selection defaults to CSV. The one-shot `cas-migrate`
 service upgrades the database before the API starts. See the
 [Docker deployment guide](docker.md) for upgrade precautions and optional scraping.
@@ -199,3 +197,26 @@ scheduler status but does not prove a durable write or identity resolution.
 - **Container cannot connect to PostgreSQL:** use the Compose service name
   `db` on port `5432` from the API container; host processes use the published
   host port configured by the operator.
+
+## Scraping authorization
+
+The production PMS session and authorization contract is external. Both mounts
+use `app.api.scraping_access.trusted_scraping_access`. Install a FastAPI
+dependency override on each application that authenticates the request with
+the trusted host, checks tenant and service scope, then returns a
+`ScrapingAccess` with explicitly authorized capabilities. Return None for an
+unauthenticated request. Never map arbitrary headers, form fields or document
+contents directly to permissions. The current registry is global. Do not
+grant tenant-local identities global access without scope review.
+
+- `monitor` permits registry GETs, operational health and all monitoring reads.
+- `administer_registry` allows POST, PUT and PATCH. It does not imply monitoring.
+- Only process liveness at `/health` is public among the scraping health routes.
+- Absent identity returns 401. Insufficient permission returns 403. A disabled
+  feature can still return 503 after authorization. The stock adapter grants nothing.
+
+Administrative audit events contain the action and outcome only. Correlate
+operator identity in the trusted PMS audit system. Do not send request bodies,
+target URLs, account names, CAS identifiers or credentials to application logs.
+The investor resolver remains a separate dependency. Compose keeps durable
+CAS uploads disabled until the real PMS identity contract is verified.

@@ -26,21 +26,6 @@ jobs:
     env:
       CAS_SCHEDULER_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
-      POSTGRES_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_job_test
-      POSTGRES_MIGRATION_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_migration_test
-
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: ci_user
-          POSTGRES_PASSWORD: ci_test_password
-          POSTGRES_DB: ownbooks_job_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ci_user -d ownbooks_job_test"
-          --health-interval 5s --health-timeout 5s --health-retries 12
 
     steps:
       - name: Checkout repository
@@ -60,9 +45,23 @@ jobs:
       - name: Check dependencies
         run: pip check
 
+      - name: Start disposable loopback-only PostgreSQL
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          cid=$(docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_USER=ci_user \
+            -e POSTGRES_PASSWORD -e POSTGRES_DB=ownbooks_job_test postgres:17)
+          echo "CI_PG_CONTAINER=$cid" >> "$GITHUB_ENV"
+          for attempt in {1..60}; do
+            if docker exec "$cid" pg_isready -h 127.0.0.1 -U ci_user -d ownbooks_job_test; then break; fi
+            sleep 1
+          done
+          echo "POSTGRES_TEST_DATABASE_URL=postgresql+psycopg://ci_user:$POSTGRES_PASSWORD@127.0.0.1:5432/ownbooks_job_test" >> "$GITHUB_ENV"
+          echo "POSTGRES_MIGRATION_TEST_DATABASE_URL=postgresql+psycopg://ci_user:$POSTGRES_PASSWORD@127.0.0.1:5432/ownbooks_migration_test" >> "$GITHUB_ENV"
+
       - name: Prepare isolated PostgreSQL databases
         run: |
-          docker exec "${{ job.services.postgres.id }}" createdb -U ci_user ownbooks_migration_test
+          docker exec "$CI_PG_CONTAINER" createdb -U ci_user ownbooks_migration_test
           export DATABASE_URL="$POSTGRES_TEST_DATABASE_URL"
           python -m alembic upgrade head
           python -m alembic check
@@ -78,6 +77,10 @@ jobs:
               raise SystemExit("PostgreSQL integration tests missing or skipped")
           PY
 
+      - name: Remove disposable PostgreSQL
+        if: always() && env.CI_PG_CONTAINER != ''
+        run: docker rm -fv "$CI_PG_CONTAINER"
+
   docker:
     name: Docker Verification
     runs-on: ubuntu-latest
@@ -86,9 +89,7 @@ jobs:
 
     env:
       POSTGRES_USER: ci_user
-      POSTGRES_PASSWORD: ci_test_password
       POSTGRES_DB: ownbooks_ci
-      DATABASE_URL: postgresql+psycopg2://ci_user:ci_test_password@db:5432/ownbooks_ci
       CAS_SCHEDULER_ENABLED: "false"
       MAX_PDF_UPLOAD_SIZE_BYTES: "10485760"
       LOG_LEVEL: INFO
@@ -96,6 +97,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Generate isolated role secrets
+        run: python3 scripts/generate_db_secrets.py
 
       - name: Validate Docker Compose
         run: docker compose config --quiet
@@ -137,10 +141,6 @@ jobs:
 
       - name: Configure isolated scraping services
         run: |
-          password=$(openssl rand -hex 24)
-          echo "::add-mask::$password"
-          echo "SCRAPING_POSTGRES_PASSWORD=$password" >> "$GITHUB_ENV"
-          echo "SCRAPING_DATABASE_URL=postgresql+psycopg://nav_ci:$password@scraping-db:5432/nav_ci" >> "$GITHUB_ENV"
           echo "SCRAPING_POSTGRES_USER=nav_ci" >> "$GITHUB_ENV"
           echo "SCRAPING_EXPECTED_DATABASE=nav_ci" >> "$GITHUB_ENV"
           echo "SCRAPING_ENVIRONMENT=development" >> "$GITHUB_ENV"
@@ -152,16 +152,17 @@ jobs:
           docker compose up -d --wait --wait-timeout 120
           docker compose exec -T scraping-api alembic -c alembic_scraping.ini check
           curl -fsS http://127.0.0.1:8001/health
-          curl -fsS http://127.0.0.1:8001/scraping/targets |
-            python -c 'import json, sys; assert json.load(sys.stdin)["total"] == 0'
-          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/scraping/health)" = 503
+          for route in targets monitoring health; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/scraping/$route)" = 401
+          done
+          docker compose exec -T scraping-db sh -c 'test "$(psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM scrape_targets")" = 0'
 
       - name: Verify scheduler telemetry on an empty registry without egress
         env:
           SCRAPING_SCHEDULER_ENABLED: "true"
         run: |
           docker compose --profile scheduler up -d --wait --wait-timeout 120
-          curl -fsS http://127.0.0.1:8001/scraping/health
+          docker compose --profile scheduler exec -T nav-scheduler python -m app.scraping.scheduler_health
           docker compose --profile scheduler stop nav-scheduler
           curl -fsS http://127.0.0.1:8001/health
 

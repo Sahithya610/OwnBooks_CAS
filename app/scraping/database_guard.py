@@ -7,7 +7,7 @@ from app.scraping.settings import ScrapingConfigurationError, ScrapingSettings
 
 def guarded_connection(config: ScrapingSettings, *, readonly: bool = False) -> psycopg.Connection:
     url = config.url
-    if config != ScrapingSettings.load():
+    if config != ScrapingSettings.load(writer=config.writer):
         raise ScrapingConfigurationError("Scraping destination changed. Restart the process.")
     options = "-c search_path=public -c lock_timeout=5000 -c statement_timeout=60000"
     if readonly:
