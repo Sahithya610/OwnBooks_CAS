@@ -5,6 +5,80 @@ The default file runs CAS only. Add `compose.scraping.yaml` for the registry,
 monitoring and an independent PostgreSQL 16 instance. Both APIs bind to loopback.
 The NAV process requires a further opt-in.
 
+## Development resource limits
+
+Keep existing private env files. New defaults apply on recreation with the
+existing project name. Build with `docker compose --env-file .env.cas build api`
+after updating the checkout, then use the startup commands below. Use BuildKit
+for the pip cache mount. The last Dockerfile stage is production.
+
+Each prefix supports `_CPUS`, `_MEMORY`, `_PIDS` and `_STOP_GRACE` overrides.
+PG and JOB apply per container across both stacks. Set them in the CAS env
+file and set MONITOR_API and NAV in the scraping env file.
+
+| Prefix | CPUs | Memory | PIDs | Stop grace |
+| --- | ---: | ---: | ---: | ---: |
+| CAS_API | 2 | 512m | 128 | 60s |
+| MONITOR_API | 1 | 384m | 96 | 60s |
+| NAV | 1 | 512m | 128 | 90s |
+| PG | 1 | 512m | 192 | 60s |
+| JOB (roles and migrations) | 1 | 384m | 64 | 60s |
+
+The CAS API mounts a private 64 MiB tmpfs at `/tmp` with noexec, nosuid,
+nodev and sticky permissions. Set `CAS_TMP_SIZE` alongside the upload cap
+and memory limit. Budget for multipart spooling and a second working copy
+per concurrent request. Default upload limit is 10 MiB. Limit concurrency
+at ingress and monitor free space, memory and CPU throttling under load.
+
+An uncapped Docker Desktop run through startup and five sequential 8,602-byte
+synthetic multipage uploads peaked at 112 MiB for CAS, 85 MiB for monitoring,
+97 MiB for NAV and 82/119 MiB for PostgreSQL. Long-running services peaked
+at 9 to 13 tasks each. The defaults allow several times this memory and
+task use, a CPU per service and a second CPU for upload bursts. One-shot
+job limits are conservative estimates checked by applying both histories.
+Retest with representative concurrent workloads, recovery and shutdown
+before setting production limits.
+
+See the [local image audit](phase3-image-audit.md) for measured sizes and open advisories.
+
+## Dependency maintenance
+
+Use Python 3.11. Runtime and test environments install only hashed wheels.
+Build the development image with `docker build --target test -t ownbooks-ci:test .`.
+Test data and tests stay outside both images. For local tests in a fresh
+virtual environment install the development lock and run `python -m pytest`
+with isolated test settings. Never point database tests at a retained database.
+
+Edit the direct requirements in the two `.in` files. With uv 0.12.1 regenerate
+in order, review the diff and check both builds. To refresh an existing pin
+add `--upgrade-package NAME` when compiling the relevant lock.
+
+```powershell
+uv pip compile requirements.in --python-version 3.11 --universal --generate-hashes --no-strip-extras --no-cache -o requirements.txt
+uv pip compile requirements-dev.in --python-version 3.11 --universal --generate-hashes --no-strip-extras --no-cache -o requirements-dev.txt
+python -m pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
+python -m pip check
+```
+
+| Dependencies | Reason |
+| --- | --- |
+| FastAPI, Uvicorn standard, python-multipart | HTTP servers, multipart uploads and existing server extras |
+| Pydantic, pydantic-settings | Schemas and configuration |
+| SQLAlchemy, Alembic | Sessions and both migration histories |
+| psycopg binary, psycopg2-binary | Compose and scraping use v3. Retain v2 for compatible legacy connection URLs |
+| pdfplumber, RapidFuzz | PDF extraction and matching. Pillow stays installed through pdfplumber |
+| APScheduler, HTTPX, BeautifulSoup | Scheduling, HTTP clients and HTML parsing |
+| pip, setuptools, wheel | Replace inherited packaging tools with reviewed versions |
+| pytest, ReportLab, pikepdf, direct Pillow requirement | Development tests and synthetic fixtures including encrypted PDFs |
+| pandas | Removed after import review and regression tests. NumPy is no longer pulled in |
+
+The development lock constrains shared packages to the runtime versions.
+When updating Python, verify the official image digest, update the Dockerfile
+and repeat clean builds, both test environments and image scans. GitHub Actions
+scans the installed Python and OS packages in both stages. Review all findings,
+including those without fixes. High and critical Trivy results fail the job.
+The separate pip-audit check fails on any known Python advisory.
+
 ## Before upgrading an existing deployment
 
 Keep the same project name, project directory, private environment, database names

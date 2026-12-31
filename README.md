@@ -22,12 +22,14 @@ Validation errors are returned with the parsed data and prevent matching and fin
 
 ## Setup
 
+Use the development lock below for tests and synthetic fixture generation. The production image uses only the [runtime lock](docs/docker.md#dependency-maintenance).
+
 Python 3.11 is used by the project virtual environment. From the repository root:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
 ```
 
 On macOS or Linux, activate with `source .venv/bin/activate` instead. Start the service with:

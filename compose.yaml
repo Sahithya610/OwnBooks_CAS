@@ -1,6 +1,10 @@
 x-cas-image: &cas-image
   image: ${OWNBOOKS_IMAGE:-ownbooks-cas:1.2}
   pull_policy: never
+  cpus: "${JOB_CPUS:-1}"
+  mem_limit: "${JOB_MEMORY:-384m}"
+  pids_limit: "${JOB_PIDS:-64}"
+  stop_grace_period: "${JOB_STOP_GRACE:-60s}"
 
 services:
   api:
@@ -27,7 +31,12 @@ services:
       cas-migrate:
         condition: service_completed_successfully
     restart: unless-stopped
-    stop_grace_period: 60s
+    cpus: "${CAS_API_CPUS:-2}"
+    mem_limit: "${CAS_API_MEMORY:-512m}"
+    pids_limit: "${CAS_API_PIDS:-128}"
+    stop_grace_period: "${CAS_API_STOP_GRACE:-60s}"
+    tmpfs:
+      - "/tmp:rw,noexec,nosuid,nodev,size=${CAS_TMP_SIZE:-64m},mode=1777"
 
   cas-migrate:
     <<: *cas-image
@@ -49,6 +58,10 @@ services:
 
   db:
     image: postgres:16
+    cpus: "${PG_CPUS:-1}"
+    mem_limit: "${PG_MEMORY:-512m}"
+    pids_limit: "${PG_PIDS:-192}"
+    stop_grace_period: "${PG_STOP_GRACE:-60s}"
     secrets: [cas_admin]
     environment:
       POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}

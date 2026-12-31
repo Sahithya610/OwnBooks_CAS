@@ -1,0 +1,20 @@
+# Runtime for both APIs, NAV, role provisioning and migrations.
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+sqlalchemy
+psycopg2-binary
+psycopg[binary]
+pdfplumber
+rapidfuzz
+apscheduler
+httpx
+python-multipart
+alembic
+beautifulsoup4
+
+# Replace vulnerable packaging tools inherited from the base.
+pip>=26.2
+setuptools>=84.1
+wheel

@@ -1,4 +1,4 @@
-﻿FROM python:3.11-slim
+﻿FROM python:3.11-slim@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d AS runtime
 
 # Python runtime configuration
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,8 +10,7 @@ WORKDIR /app
 
 # Install dependencies
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip install --no-compile --require-hashes --only-binary=:all: -r requirements.txt && python -m pip check
 
 # Create non-root user
 RUN groupadd --system appgroup && \
@@ -37,3 +36,11 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD pytho
 
 # Start FastAPI
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+
+FROM runtime AS test
+USER root
+COPY requirements-dev.txt .
+RUN --mount=type=cache,target=/root/.cache/pip python -m pip install --no-compile --require-hashes --only-binary=:all: -r requirements-dev.txt && python -m pip check
+USER appuser
+
+FROM runtime AS production

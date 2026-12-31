@@ -1,0 +1,7 @@
+# Test and synthetic fixture generation environment, constrained to runtime versions.
+-r requirements.in
+-c requirements.txt
+pytest
+reportlab
+pikepdf
+Pillow

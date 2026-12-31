@@ -2,6 +2,10 @@
 x-scraping-image: &scraping-image
   image: ${OWNBOOKS_IMAGE:-ownbooks-cas:1.2}
   pull_policy: never
+  cpus: "${JOB_CPUS:-1}"
+  mem_limit: "${JOB_MEMORY:-384m}"
+  pids_limit: "${JOB_PIDS:-64}"
+  stop_grace_period: "${JOB_STOP_GRACE:-60s}"
 
 x-scraping-env: &scraping-env
   SCRAPING_ENVIRONMENT: ${SCRAPING_ENVIRONMENT:?Set SCRAPING_ENVIRONMENT}
@@ -17,6 +21,10 @@ x-ready: &ready
 services:
   scraping-db:
     image: postgres:16
+    cpus: "${PG_CPUS:-1}"
+    mem_limit: "${PG_MEMORY:-512m}"
+    pids_limit: "${PG_PIDS:-192}"
+    stop_grace_period: "${PG_STOP_GRACE:-60s}"
     secrets: [nav_admin]
     environment:
       POSTGRES_USER: ${SCRAPING_POSTGRES_USER:?Set SCRAPING_POSTGRES_USER}
@@ -53,6 +61,10 @@ services:
   scraping-api:
     <<: *scraping-image
     secrets: [nav_monitor, nav_registry]
+    cpus: "${MONITOR_API_CPUS:-1}"
+    mem_limit: "${MONITOR_API_MEMORY:-384m}"
+    pids_limit: "${MONITOR_API_PIDS:-96}"
+    stop_grace_period: "${MONITOR_API_STOP_GRACE:-60s}"
     command: ["uvicorn", "app.api.scraping_monitoring:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
     ports:
       - "127.0.0.1:${SCRAPING_PORT:-8001}:8001"
@@ -94,7 +106,10 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 3
-    stop_grace_period: 90s
+    cpus: "${NAV_CPUS:-1}"
+    mem_limit: "${NAV_MEMORY:-512m}"
+    pids_limit: "${NAV_PIDS:-128}"
+    stop_grace_period: "${NAV_STOP_GRACE:-90s}"
     restart: "on-failure:3"
 
   scraping-roles:
