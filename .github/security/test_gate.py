@@ -118,6 +118,32 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.read()
 
+    def test_missing_scanner_reports_are_blocking_errors(self):
+        self.read()
+        self.folder.joinpath("trivy.json").unlink()
+        with self.assertRaisesRegex(ValueError, r"Blocking security error: missing trivy\.json"):
+            findings(self.folder)
+        self.folder.joinpath("trivy.json").write_text("not-json")
+        self.folder.joinpath("pip-audit.json").unlink()
+        with self.assertRaisesRegex(ValueError, r"Blocking security error: missing pip-audit\.json"):
+            findings(self.folder)
+
+    def test_invalid_scanner_reports_are_blocking_errors(self):
+        self.read()
+        self.folder.joinpath("pip-audit.json").write_text("[]")
+        with self.assertRaisesRegex(ValueError, r"Blocking security error: invalid pip-audit\.json"):
+            findings(self.folder)
+        self.folder.joinpath("pip-audit.json").write_text(json.dumps({"dependencies": [self.package]}))
+        self.folder.joinpath("trivy.json").write_text(json.dumps({"Results": {}}))
+        with self.assertRaisesRegex(ValueError, r"Blocking security error: invalid trivy\.json"):
+            findings(self.folder)
+
+    def test_custom_pillow_metadata_name_is_case_insensitive(self):
+        custom = json.loads(self.folder.joinpath("custom-packages.json").read_text())
+        custom[0]["name"] = "pIlLoW"
+        self.folder.joinpath("custom-packages.json").write_text(json.dumps(custom))
+        self.assertEqual(self.read(), [])
+
     def test_pip_exit_must_match(self):
         self.package["vulns"] = [{"id": "TEST-1", "fix_versions": []}]
         with self.assertRaises(ValueError):

@@ -229,7 +229,8 @@ jobs:
           custom = []
           for package in distributions():
               record = {"name": package.metadata["Name"], "version": package.version}
-              if record == {"name": "Pillow", "version": "13.0.0.post1"}:
+              normalized_name = record["name"].strip().casefold()
+              if normalized_name == "pillow" and record["version"] == "13.0.0.post1":
                   custom.append(record | {
                       "upstream_commit": "f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
                       "source_sha256": "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510",
