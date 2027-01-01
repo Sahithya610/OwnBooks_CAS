@@ -5,15 +5,20 @@ on:
     branches:
       - main
       - deployment-hardening
+      - staging
       - member1-development
       - member2-development
       - member3-development
+    tags: ["**"]
 
   pull_request:
     branches:
       - main
 
   workflow_dispatch:
+
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -39,6 +44,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-dev.txt
 
+      - name: Test security policy
+        run: python -I -m unittest discover -s .github/security
+
       - name: Install dependencies
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
@@ -51,7 +59,7 @@ jobs:
           export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
           echo "::add-mask::$POSTGRES_PASSWORD"
           cid=$(docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_USER=ci_user \
-            -e POSTGRES_PASSWORD -e POSTGRES_DB=ownbooks_job_test postgres:17)
+            -e POSTGRES_PASSWORD -e POSTGRES_DB=ownbooks_job_test postgres:14)
           echo "CI_PG_CONTAINER=$cid" >> "$GITHUB_ENV"
           for attempt in {1..60}; do
             if docker exec "$cid" pg_isready -h 127.0.0.1 -U ci_user -d ownbooks_job_test; then break; fi
@@ -119,6 +127,7 @@ jobs:
         run: |
           # Both Docker targets run pip check before removing the installer.
           docker compose exec -T api python -c 'import importlib.util; assert importlib.util.find_spec("pip") is None'
+          docker compose exec -T api python -c 'from PIL import Image, ImageMath; m=Image.new("I", (1, 1), -(2**31)); n=Image.new("I", (1, 1), -1); assert ImageMath.lambda_eval(lambda a: a["m"] / a["n"], m=m, n=n).getpixel((0, 0)) == -(2**31); assert ImageMath.lambda_eval(lambda a: a["m"] % a["n"], m=m, n=n).getpixel((0, 0)) == 0'
           docker compose exec -T api alembic check
           curl -fsS -F file=@data/synthetic_cas/cas_demo.pdf http://127.0.0.1:8000/reports/upload |
             python -c 'import json, sys; r = json.load(sys.stdin); assert r["status"] == "COMPLETED" and len(r["schemes"]) == 2'
@@ -212,22 +221,62 @@ jobs:
         run: docker build --target "${{ matrix.target }}" -t ownbooks:scan .
       - name: Audit installed Python distributions
         run: |
-          docker run --rm -i --network none ownbooks:scan python - > "$RUNNER_TEMP/packages.txt" <<'PY'
+          mkdir -p "$RUNNER_TEMP/reports"
+          docker run --rm -i --network none ownbooks:scan python - > "$RUNNER_TEMP/reports/package-inventory.json" <<'PY'
+          import json
           from importlib.metadata import distributions
+          records = []
+          custom = []
           for package in distributions():
-              print(f"{package.name}=={package.version}")
+              record = {"name": package.metadata["Name"], "version": package.version}
+              if record == {"name": "Pillow", "version": "13.0.0.post1"}:
+                  custom.append(record | {
+                      "upstream_commit": "f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
+                      "source_sha256": "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510",
+                      "patch_sha256": "53975af1d4e10057ac91a745343b91dc259d60ce4ee101f68459c107fedce035",
+                  })
+              else:
+                  records.append(record)
+          print(json.dumps({"packages": records, "custom": custom}))
           PY
-          test -s "$RUNNER_TEMP/packages.txt"
-          pipx run --spec pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip -r "$RUNNER_TEMP/packages.txt"
-      - name: Scan all severities and block high or critical findings
+          cd "$RUNNER_TEMP/reports"
+          python - <<'PY'
+          import json
+          data = json.load(open("package-inventory.json"))
+          with open("packages.txt", "w") as output:
+              for package in data["packages"] + data["custom"]:
+                  output.write(f"{package['name']}=={package['version']}\n")
+          with open("custom-packages.json", "w") as output:
+              json.dump(data["custom"], output)
+          with open("pip-audit-input.txt", "w") as output:
+              for package in data["packages"]:
+                  output.write(f"{package['name']}=={package['version']}\n")
+          PY
+          test -s packages.txt && test -s custom-packages.json
+          # Exit 1 can indicate findings. The gate requires matching, complete JSON.
+          status=0
+          pipx run --spec pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip \
+            -r pip-audit-input.txt --format json --output pip-audit.json || status=$?
+          echo "$status" > pip.exit
+          test "$status" -le 1 && test -s pip-audit.json
+      - name: Scan all OS and language findings
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
-          mkdir "$RUNNER_TEMP/scan"
+          mkdir -p "$RUNNER_TEMP/reports" "$RUNNER_TEMP/scan"
           docker image save -o "$RUNNER_TEMP/scan/image.tar" ownbooks:scan
           docker run --rm -v "$RUNNER_TEMP/scan:/scan" \
             aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
             image --scanners vuln --input /scan/image.tar --format json --output /scan/results.json
-          jq -r '.Results[] | .Target as $t | .Vulnerabilities[]? |
-            [$t, .PkgName, .InstalledVersion, .Severity, .VulnerabilityID, .FixedVersion] | @tsv' "$RUNNER_TEMP/scan/results.json"
-          jq -e 'any(.Results[]; .Class == "os-pkgs") and any(.Results[]; .Class == "lang-pkgs") and
-            all(.Results[].Vulnerabilities[]?; .Severity != "HIGH" and .Severity != "CRITICAL")' "$RUNNER_TEMP/scan/results.json"
+          mv "$RUNNER_TEMP/scan/results.json" "$RUNNER_TEMP/reports/trivy.json"
+      - name: Enforce security policy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          APPROVED_SHA256: ${{ vars.UPSTREAM_EXCEPTIONS_SHA256 }}
+        run: python3 -I .github/security/gate.py "$RUNNER_TEMP/reports" "${{ matrix.target }}"
+      - name: Retain full reports even when blocked
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error

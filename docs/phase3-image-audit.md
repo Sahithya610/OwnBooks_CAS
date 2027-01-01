@@ -1,5 +1,125 @@
 # Phase 3 image security review
 
+## Upstream remediation verification on 2027-01-01
+
+The official Pillow fix is merged in
+[Pillow pull request 10641](https://github.com/python-pillow/Pillow/pull/10641)
+at commit `f1d7ae17507a9131ee5f7599dd045a6ef4d40e08`. PyPI still exposes
+13.0.0 as the newest release and does not publish a fixed release. The image
+therefore applies that exact upstream patch to the hash-verified
+13.0.0 source archive and installs the resulting local distribution as
+`Pillow 13.0.0.post1`. The source archive SHA-256 is
+`cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510` and the
+patch SHA-256 is
+`53975af1d4e10057ac91a745343b91dc259d60ce4ee101f68459c107fedce035`.
+The build dependency `pybind11 3.1.0` is also hash locked.
+
+Two clean no-cache builds produced the same wheel SHA-256
+`19900bd6201f08ac9340cdd6707f7301b7f67d5083f518b171ea23ac719bccef`.
+`SOURCE_DATE_EPOCH=0` normalizes wheel timestamps. The official regression
+test for ImageMath division and modulo passes, and pdfplumber imports against
+the patched distribution. This is a source backport, not a falsified upstream
+release version. The custom inventory is recorded separately so pip-audit
+cannot mistake it for a PyPI release.
+
+Fresh pip-audit scans report zero findings for all public distributions in
+both images. Trivy reports no language-package finding for the patched Pillow
+wheel. The Debian findings remain and continue to block the gate.
+
+The selected runtime remains the digest-pinned official Python 3.11 slim
+Trixie image. Alpine passed native smoke checks but would change the libc
+runtime, UBI is a separate distribution family, and distroless cannot run the
+current migration and provisioning entry points. Bookworm produced more
+findings, including two critical matches. Trixie signed indexes offered zero
+upgrades and util-linux `2.41.5-0+deb13u1` remains the candidate version.
+
+The fresh scan found 55 HIGH records in each image, all without a Trivy fixed
+version. The checked-in exception registry contains 110 exact development
+records: one for every HIGH package finding in each image. They expire on
+2027-01-14 and use the independent reviewer role
+`independent-security-reviewer`; a maintainer must verify the reviewer and
+approve the exact file hash before setting the repository variable. No
+production approval is granted by this file.
+
+## Fresh scan results on 2027-01-01
+
+Each image was scanned with Trivy 0.77.0 using the current downloaded
+database. Runtime image libraries required by the patched Pillow build add OS
+package inventory, so the total OS matches are higher than the prior scan.
+This is not a Debian vulnerability reduction.
+
+| Image | Critical | High | Medium | Low | Unknown | Total | Distinct advisories |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| production | 0 | 55 | 129 | 100 | 24 | 308 | 185 |
+| test | 0 | 55 | 129 | 100 | 24 | 308 | 185 |
+
+The security gate blocks the 55 HIGH records for each image and reports the
+remaining 253 records. The 17 distinct High severity Debian advisories remain
+open in the Debian tracker with no fixed Trixie version. They are inventory
+findings and are not treated as resolved.
+
+## Security checks and approval procedure
+
+The checked-in [exception list](../.github/security/exceptions.json) contains
+only the 110 exact, unfixed HIGH records from the fresh scans. pip-audit
+findings always block. In development and staging, only an exact approved
+non-CRITICAL Trivy record with no fixed version may become an exception.
+Trivy reports every severity; Critical, fixed-version, and unapproved HIGH
+findings block. Production ignores the exception registry and blocks all
+findings.
+
+| Trigger | Policy |
+| --- | --- |
+| Pull requests to main, pushes or manual runs on deployment-hardening and the three member development branches | Development |
+| Pushes or manual runs on staging | Staging |
+| Main, tags, published releases and other refs | Production, no exceptions |
+
+The matrix targets `production` and `test` describe Docker images. The event
+and ref determine the policy independently. A development pass for the
+production image cannot authorize release. Require both strict matrix checks
+on the exact release commit before promotion. Protect the workflow, gate,
+approval file, repository variable and release refs with maintainer review.
+The repository contains no deployment job. A check triggered after GitHub
+release publication cannot prevent publication by itself.
+
+1. Review the two raw reports in the `security-<target>-<attempt>` artifact.
+   Each artifact also contains the package inventory, pip exit status and
+   decisions when evaluation completes. Missing or incomplete scans fail CI.
+   The gate verifies inventory coverage and checks pip-audit exit 1 against
+   actual findings. Both scanners still run when the other reports findings.
+2. For a demonstrated upstream blocker, submit a separate review with a
+   named owner and independent reviewer. Record the upstream evidence,
+   practical exposure and compensating controls. Use synthetic data only
+   in development and staging. Never approve a production deployment.
+3. Each JSON array entry needs all of the following string fields. Copy
+   exact identifiers from the corresponding decision. No wildcards apply.
+
+   | Fields | Required values |
+   | --- | --- |
+   | `environment`, `target` | development or staging, and production or test image |
+   | `scanner`, `advisory`, `package`, `version`, `severity` | Exact scanner record. pip-audit uses UNRATED. Each scanner needs its own review |
+   | `owner`, `reviewer`, `review_url` | Distinct accounts and the OwnBooks_CAS review PR URL |
+   | `reason`, `mitigation` | Upstream status, justification and enforced safeguards |
+   | `reviewed`, `expires` | UTC dates in YYYY-MM-DD format, at most 14 days apart. The expiry date itself is blocked |
+
+4. Only after verifying actual sign-off, a maintainer authorizes the exact
+   reviewed file bytes via the Actions repository variable
+   `UPSTREAM_EXCEPTIONS_SHA256`. Compute the digest from the reviewed Git
+   blob, avoiding local line ending conversion. For example, in Bash run
+   `git show HEAD:.github/security/exceptions.json | sha256sum`.
+   The gate checks the digest and review fields. It cannot independently
+   verify the identities behind a PR. Restrict variable administration.
+   An edited file alone grants no approvals. The maintainer must set the
+   variable only after independently reviewing the 110 entries.
+5. Recheck upstream at least weekly. Remove obsolete entries and repeat
+   review for every renewal or change. Clear the variable to revoke all
+   nonempty approvals. Expired or future-dated records invalidate the list.
+   Rerun checks before promotion. A previous green run does not re-evaluate
+   itself on expiry.
+
+Run `python -I -m unittest discover -s .github/security` to exercise the
+policy using synthetic records. The original scan details follow.
+
 ## CI remediation on 2026-12-31
 
 [Run 52953984606](https://github.com/Sahithya610/OwnBooks_CAS/actions/runs/52953984606)
@@ -38,11 +158,12 @@ two Python 3.11 locks with uv left all versions and hashes unchanged.
 
 [Pillow CVE-2026-137940](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)
 is medium severity. The affected range includes every release through 13.0.0,
-the latest available version. pdfplumber 0.11.11 requires Pillow >=13.0.0.
-The affected ImageMath division and modulo operations can crash a process.
-No direct use was found in application or fixture code. Keep untrusted images
-out of those operations and retest extraction and fixture generation when
-a fixed wheel is available.
+which remains the latest PyPI release. pdfplumber 0.11.11 requires Pillow
+>=13.0.0. The runtime now uses the reproducible 13.0.0.post1 wheel built from
+the official merged patch described above. The ImageMath division and modulo
+regression tests pass. Keep the local backport until Pillow publishes a
+release containing the same fix, then replace it with the official release
+after repeating the scans.
 
 ## Debian 13.8
 
