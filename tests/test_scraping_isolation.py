@@ -41,7 +41,7 @@ def test_disabled_cas_and_no_database_fallback(monkeypatch):
     from app.main import app
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
-        assert client.get("/scraping/targets").status_code == 503
+        assert client.get("/scraping/targets").status_code == 401
     with pytest.raises(ScrapingConfigurationError, match="SCRAPING_DATABASE_URL"):
         get_scraping_database()
     monkeypatch.setenv("SCRAPING_ENABLED", "true")
@@ -90,7 +90,8 @@ def test_api_and_scheduler_share_scraping_binding(monkeypatch):
     monkeypatch.setenv("SCRAPING_ENABLED", "true")
     with patch("psycopg.connect") as connect:
         database = get_scraping_database()
-        dependency = registry_session()
+        from starlette.requests import Request
+        dependency = registry_session(Request({"type": "http", "method": "GET"}))
         try:
             assert next(dependency).get_bind() is database.engine
             assert build_scheduler(Mock()).uses_factory(database.sessions)

@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api import scraping_monitoring as api
 from app.api.scraping import registry_session
+from app.api.scraping_access import ScrapingAccess, trusted_scraping_access
 from app.scraping.db import ScrapingBase
 from app.scraping.models import FundScheme, NAVObservation, ScrapeRun, ScrapeTarget
 from app.scraping.monitoring_schemas import Scheduler, Snapshot
@@ -38,6 +39,8 @@ def reports(monkeypatch):
             yield db
 
     monkeypatch.setitem(api.app.dependency_overrides, registry_session, session)
+    monkeypatch.setitem(api.app.dependency_overrides, trusted_scraping_access,
+                        lambda: ScrapingAccess(monitor=True))
     monkeypatch.setitem(api.app.dependency_overrides, api.clock, lambda: NOW)
     try:
         with TestClient(api.app) as http:

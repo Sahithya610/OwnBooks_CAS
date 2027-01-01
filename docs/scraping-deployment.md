@@ -29,8 +29,10 @@ instruction to deploy without approval.
   Production requires verify-full TLS and a trusted root certificate. Restrict
   endpoints and roles at the server/network layer as well. Database name alone
   cannot distinguish two different clusters with identically named databases.
-* SCRAPING_ENABLED defaults to false. The API returns 503 on registry routes
-  while disabled. True validates the scraping configuration at API startup.
+* SCRAPING_ENABLED defaults to false. Authorized registry requests return 503 while disabled.
+  Anonymous requests receive 401 even if the feature is enabled. See the
+  [PMS access contract](PMS_INTEGRATION_GUIDE.md#scraping-authorization). True validates the scraping configuration at API startup.
+  The standalone scheduler also requires `SCRAPING_SCHEDULER_ENABLED=true`.
   Explicit scheduler and migration commands always require scraping settings.
   Use the same server, port, name and schema for the API and scheduler.
 * Separate inspection, migration and runtime credentials. Inspection requires

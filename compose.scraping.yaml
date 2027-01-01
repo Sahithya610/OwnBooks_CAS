@@ -1,0 +1,153 @@
+# Add with -f compose.yaml -f compose.scraping.yaml after building api.
+x-scraping-image: &scraping-image
+  image: ${OWNBOOKS_IMAGE:-ownbooks-cas:1.2}
+  pull_policy: never
+  cpus: "${JOB_CPUS:-1}"
+  mem_limit: "${JOB_MEMORY:-384m}"
+  pids_limit: "${JOB_PIDS:-64}"
+  stop_grace_period: "${JOB_STOP_GRACE:-60s}"
+
+x-scraping-env: &scraping-env
+  SCRAPING_ENVIRONMENT: ${SCRAPING_ENVIRONMENT:?Set SCRAPING_ENVIRONMENT}
+  SCRAPING_EXPECTED_DATABASE: ${SCRAPING_EXPECTED_DATABASE:?Set SCRAPING_EXPECTED_DATABASE}
+  SCRAPING_MONITOR_DIR: /run/ownbooks/scraping
+
+x-ready: &ready
+  scraping-db:
+    condition: service_healthy
+  scraping-migrate:
+    condition: service_completed_successfully
+
+services:
+  scraping-db:
+    image: postgres:16
+    cpus: "${PG_CPUS:-1}"
+    mem_limit: "${PG_MEMORY:-512m}"
+    pids_limit: "${PG_PIDS:-192}"
+    stop_grace_period: "${PG_STOP_GRACE:-60s}"
+    secrets: [nav_admin]
+    environment:
+      POSTGRES_USER: ${SCRAPING_POSTGRES_USER:?Set SCRAPING_POSTGRES_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/nav_admin
+      POSTGRES_DB: ${SCRAPING_EXPECTED_DATABASE:?Set SCRAPING_EXPECTED_DATABASE}
+    networks: [scraping-db]
+    volumes:
+      - scraping_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  scraping-migrate:
+    <<: *scraping-image
+    secrets: [nav_migrate]
+    command: ["python", "-m", "scripts.compose_migrate", "scraping"]
+    environment:
+      <<: *scraping-env
+      SCRAPING_DB_ROLE: nav_migrate
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    networks: [scraping-db]
+    depends_on:
+      scraping-roles:
+        condition: service_completed_successfully
+      scraping-db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+
+  scraping-api:
+    <<: *scraping-image
+    secrets: [nav_monitor, nav_registry]
+    cpus: "${MONITOR_API_CPUS:-1}"
+    mem_limit: "${MONITOR_API_MEMORY:-384m}"
+    pids_limit: "${MONITOR_API_PIDS:-96}"
+    stop_grace_period: "${MONITOR_API_STOP_GRACE:-60s}"
+    command: ["uvicorn", "app.api.scraping_monitoring:app", "--host", "0.0.0.0", "--port", "8001", "--no-access-log"]
+    ports:
+      - "127.0.0.1:${SCRAPING_PORT:-8001}:8001"
+    environment:
+      <<: *scraping-env
+      SCRAPING_DB_ROLE: nav_monitor
+      SCRAPING_ENABLED: ${SCRAPING_ENABLED:-false}
+      SCRAPING_NAV_POLICIES:
+    depends_on: *ready
+    networks: [scraping-db, scraping-http]
+    volumes:
+      - scraping_monitor:/run/ownbooks/scraping:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    restart: unless-stopped
+
+  nav-scheduler:
+    <<: *scraping-image
+    profiles: [scheduler]
+    secrets: [nav_runtime]
+    command: ["python", "-m", "app.scraping.run_scheduler"]
+    environment:
+      <<: *scraping-env
+      SCRAPING_DB_ROLE: nav_runtime
+      SCRAPING_SCHEDULER_ENABLED: ${SCRAPING_SCHEDULER_ENABLED:-false}
+      SCRAPING_METADATA_SYNC_ENABLED: ${SCRAPING_METADATA_SYNC_ENABLED:-false}
+      SCRAPING_METADATA_SYNC_INTERVAL_HOURS: ${SCRAPING_METADATA_SYNC_INTERVAL_HOURS:-24}
+    depends_on: *ready
+    networks: [scraping-db, provider]
+    volumes:
+      - scraping_monitor:/run/ownbooks/scraping
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.scraping.scheduler_health"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
+    cpus: "${NAV_CPUS:-1}"
+    mem_limit: "${NAV_MEMORY:-512m}"
+    pids_limit: "${NAV_PIDS:-128}"
+    stop_grace_period: "${NAV_STOP_GRACE:-90s}"
+    restart: "on-failure:3"
+
+  scraping-roles:
+    <<: *scraping-image
+    command: ["python", "-m", "scripts.database_roles", "nav"]
+    secrets: [nav_admin, nav_migrate, nav_runtime, nav_monitor, nav_registry]
+    environment:
+      <<: *scraping-env
+      SCRAPING_DB_ROLE: nav_migrate
+      ADMIN_USER: ${SCRAPING_POSTGRES_USER:?Set SCRAPING_POSTGRES_USER}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+      ADOPT_EXISTING_TABLES: ${NAV_ADOPT_EXISTING_TABLES:-false}
+    networks: [scraping-db]
+    depends_on:
+      scraping-db:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+    restart: "no"
+
+networks:
+  scraping-db:
+    internal: true
+  scraping-http:
+  provider:
+
+volumes:
+  scraping_data:
+  scraping_monitor:
+
+secrets:
+  nav_admin:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/nav_admin
+  nav_migrate:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/nav_migrate
+  nav_runtime:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/nav_runtime
+  nav_monitor:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/nav_monitor
+  nav_registry:
+    file: ${OWNBOOKS_SECRETS_DIR:-./.secrets}/nav_registry

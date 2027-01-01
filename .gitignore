@@ -7,6 +7,9 @@ venv/
 .pytest_cache/
 .env.*
 !.env.example
+!.env.compose.example
+!.env.scraping.example
+.secrets/
 .coverage
 # Already tracked synthetic fixtures stay tracked. Keep new statements and
 # local database copies out of ordinary git add operations at any depth.

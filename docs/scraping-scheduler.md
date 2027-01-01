@@ -17,6 +17,10 @@ the process holds a session advisory lock until shutdown. Allow one extra
 connection for this lock. A failed heartbeat triggers shutdown.
 
 The following deployment command can write data and make live requests.
+Set `SCRAPING_SCHEDULER_ENABLED=true` explicitly in the launcher environment.
+Missing or invalid values stop the launcher before database access.
+`SCRAPING_ENABLED` controls API access separately. See the
+[Docker deployment guide](docker.md) for the additional Compose profile.
 
     python -m app.scraping.run_scheduler
 

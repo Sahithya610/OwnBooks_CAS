@@ -4,15 +4,21 @@ on:
   push:
     branches:
       - main
+      - deployment-hardening
+      - staging
       - member1-development
       - member2-development
       - member3-development
+    tags: ["**"]
 
   pull_request:
     branches:
       - main
 
   workflow_dispatch:
+
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -26,21 +32,6 @@ jobs:
     env:
       CAS_SCHEDULER_ENABLED: "false"
       PYTHONUNBUFFERED: "1"
-      POSTGRES_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_job_test
-      POSTGRES_MIGRATION_TEST_DATABASE_URL: postgresql+psycopg://ci_user:ci_test_password@127.0.0.1:5432/ownbooks_migration_test
-
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: ci_user
-          POSTGRES_PASSWORD: ci_test_password
-          POSTGRES_DB: ownbooks_job_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ci_user -d ownbooks_job_test"
-          --health-interval 5s --health-timeout 5s --health-retries 12
 
     steps:
       - name: Checkout repository
@@ -51,18 +42,35 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Test security policy
+        run: python -I -m unittest discover -s .github/security
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --require-hashes --only-binary=:all: -r requirements-dev.txt
 
       - name: Check dependencies
         run: pip check
 
+      - name: Start disposable loopback-only PostgreSQL
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$POSTGRES_PASSWORD"
+          cid=$(docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_USER=ci_user \
+            -e POSTGRES_PASSWORD -e POSTGRES_DB=ownbooks_job_test postgres:14)
+          echo "CI_PG_CONTAINER=$cid" >> "$GITHUB_ENV"
+          for attempt in {1..60}; do
+            if docker exec "$cid" pg_isready -h 127.0.0.1 -U ci_user -d ownbooks_job_test; then break; fi
+            sleep 1
+          done
+          echo "POSTGRES_TEST_DATABASE_URL=postgresql+psycopg://ci_user:$POSTGRES_PASSWORD@127.0.0.1:5432/ownbooks_job_test" >> "$GITHUB_ENV"
+          echo "POSTGRES_MIGRATION_TEST_DATABASE_URL=postgresql+psycopg://ci_user:$POSTGRES_PASSWORD@127.0.0.1:5432/ownbooks_migration_test" >> "$GITHUB_ENV"
+
       - name: Prepare isolated PostgreSQL databases
         run: |
-          docker exec "${{ job.services.postgres.id }}" createdb -U ci_user ownbooks_migration_test
+          docker exec "$CI_PG_CONTAINER" createdb -U ci_user ownbooks_migration_test
           export DATABASE_URL="$POSTGRES_TEST_DATABASE_URL"
           python -m alembic upgrade head
           python -m alembic check
@@ -78,17 +86,18 @@ jobs:
               raise SystemExit("PostgreSQL integration tests missing or skipped")
           PY
 
+      - name: Remove disposable PostgreSQL
+        if: always() && env.CI_PG_CONTAINER != ''
+        run: docker rm -fv "$CI_PG_CONTAINER"
+
   docker:
     name: Docker Verification
     runs-on: ubuntu-latest
-    needs: test
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     env:
       POSTGRES_USER: ci_user
-      POSTGRES_PASSWORD: ci_test_password
       POSTGRES_DB: ownbooks_ci
-      DATABASE_URL: postgresql+psycopg2://ci_user:ci_test_password@db:5432/ownbooks_ci
       CAS_SCHEDULER_ENABLED: "false"
       MAX_PDF_UPLOAD_SIZE_BYTES: "10485760"
       LOG_LEVEL: INFO
@@ -97,23 +106,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Generate isolated role secrets
+        run: python3 scripts/generate_db_secrets.py
+
       - name: Validate Docker Compose
         run: docker compose config --quiet
 
       - name: Build Docker image
-        run: docker compose build
+        run: |
+          docker compose build api
+          docker build --target test -t ownbooks-ci:test .
 
-      - name: Start PostgreSQL
-        run: docker compose up -d --wait --wait-timeout 120 db
+      - name: Verify isolated PostgreSQL 14 worker recovery and persistence
+        run: bash tests/ci_scraping_pg.sh
 
-      - name: Apply database migrations
-        run: docker compose run --rm api alembic upgrade head
-
-      - name: Verify migration revision
-        run: docker compose run --rm api alembic current
-
-      - name: Start application
+      - name: Start CAS through its migration dependency
         run: docker compose up -d --wait --wait-timeout 120
+
+      - name: Verify CAS schema and synthetic upload
+        run: |
+          # Both Docker targets run pip check before removing the installer.
+          docker compose exec -T api python -c 'import importlib.util; assert importlib.util.find_spec("pip") is None'
+          docker compose exec -T api python -c 'from PIL import Image, ImageMath; m=Image.new("I", (1, 1), -(2**31)); n=Image.new("I", (1, 1), -1); assert ImageMath.lambda_eval(lambda a: a["m"] / a["n"], m=m, n=n).getpixel((0, 0)) == -(2**31); assert ImageMath.lambda_eval(lambda a: a["m"] % a["n"], m=m, n=n).getpixel((0, 0)) == 0'
+          docker compose exec -T api alembic check
+          curl -fsS -F file=@data/synthetic_cas/cas_demo.pdf http://127.0.0.1:8000/reports/upload |
+            python -c 'import json, sys; r = json.load(sys.stdin); assert r["status"] == "COMPLETED" and len(r["schemes"]) == 2'
 
       - name: Check container status
         run: docker compose ps
@@ -137,10 +154,130 @@ jobs:
           curl --fail --silent --show-error \
             http://127.0.0.1:8000/docs > /dev/null
 
+      - name: Configure isolated scraping services
+        run: |
+          echo "SCRAPING_POSTGRES_USER=nav_ci" >> "$GITHUB_ENV"
+          echo "SCRAPING_EXPECTED_DATABASE=nav_ci" >> "$GITHUB_ENV"
+          echo "SCRAPING_ENVIRONMENT=development" >> "$GITHUB_ENV"
+          echo "SCRAPING_ENABLED=true" >> "$GITHUB_ENV"
+          echo "COMPOSE_FILE=compose.yaml:compose.scraping.yaml:tests/compose.offline.yaml" >> "$GITHUB_ENV"
+
+      - name: Verify monitoring without scheduling
+        run: |
+          docker compose up -d --wait --wait-timeout 120
+          docker compose exec -T scraping-api alembic -c alembic_scraping.ini check
+          curl -fsS http://127.0.0.1:8001/health
+          for route in targets monitoring health; do
+            test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/scraping/$route)" = 401
+          done
+          docker compose exec -T scraping-db sh -c 'test "$(psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT count(*) FROM scrape_targets")" = 0'
+
+      - name: Verify scheduler telemetry on an empty registry without egress
+        env:
+          SCRAPING_SCHEDULER_ENABLED: "true"
+        run: |
+          docker compose --profile scheduler up -d --wait --wait-timeout 120
+          docker compose --profile scheduler exec -T nav-scheduler python -m app.scraping.scheduler_health
+          docker compose --profile scheduler exec -T nav-scheduler python - <<'PY'
+          import subprocess, sys
+          duplicate = subprocess.run([sys.executable, "-m", "app.scraping.run_scheduler"],
+                                     capture_output=True, timeout=30)
+          assert duplicate.returncode and b"Another scraping scheduler owns" in duplicate.stderr
+          PY
+          docker compose exec -T scraping-api python -m app.scraping.scheduler_health
+          docker compose --profile scheduler stop nav-scheduler
+          docker compose --profile scheduler start nav-scheduler
+          docker compose --profile scheduler up -d --no-deps --wait --wait-timeout 120 nav-scheduler
+          docker compose --profile scheduler stop nav-scheduler
+          curl -fsS http://127.0.0.1:8001/health
+
+      - name: Verify runtime privileges and mocked NAV persistence
+        run: |
+          docker compose run -T --rm --no-deps cas-roles python - cas < tests/ci_privileges.py
+          docker compose run -T --rm --no-deps scraping-roles python - nav < tests/ci_privileges.py
+          docker compose exec -T scraping-api python - register < tests/ci_nav.py
+          docker compose --profile scheduler run -T --rm --no-deps nav-scheduler python - collect < tests/ci_nav.py
+
       - name: Show container logs
         if: always()
-        run: docker compose logs --no-color
+        run: docker compose --profile scheduler logs --no-color
 
       - name: Clean up containers
         if: always()
-        run: docker compose down -v --remove-orphans
+        run: docker compose --profile scheduler down -v --remove-orphans
+
+  vulnerabilities:
+    name: Container and installed Python dependency vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [production, test]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build locked image
+        id: build
+        run: docker build --target "${{ matrix.target }}" -t ownbooks:scan .
+      - name: Audit installed Python distributions
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports"
+          docker run --rm -i --network none ownbooks:scan python - > "$RUNNER_TEMP/reports/package-inventory.json" <<'PY'
+          import json
+          from importlib.metadata import distributions
+          records = []
+          custom = []
+          for package in distributions():
+              record = {"name": package.metadata["Name"], "version": package.version}
+              normalized_name = record["name"].strip().casefold()
+              if normalized_name == "pillow" and record["version"] == "13.0.0.post1":
+                  custom.append(record | {
+                      "upstream_commit": "f1d7ae17507a9131ee5f7599dd045a6ef4d40e08",
+                      "source_sha256": "cdcd1ba258178f7356d74170c9a81ba4eab6a5d55748bc402a5a2a6fe6be3510",
+                      "patch_sha256": "53975af1d4e10057ac91a745343b91dc259d60ce4ee101f68459c107fedce035",
+                  })
+              else:
+                  records.append(record)
+          print(json.dumps({"packages": records, "custom": custom}))
+          PY
+          cd "$RUNNER_TEMP/reports"
+          python - <<'PY'
+          import json
+          data = json.load(open("package-inventory.json"))
+          with open("packages.txt", "w") as output:
+              for package in data["packages"] + data["custom"]:
+                  output.write(f"{package['name']}=={package['version']}\n")
+          with open("custom-packages.json", "w") as output:
+              json.dump(data["custom"], output)
+          with open("pip-audit-input.txt", "w") as output:
+              for package in data["packages"]:
+                  output.write(f"{package['name']}=={package['version']}\n")
+          PY
+          test -s packages.txt && test -s custom-packages.json
+          # Exit 1 can indicate findings. The gate requires matching, complete JSON.
+          status=0
+          pipx run --spec pip-audit==2.10.1 pip-audit --strict --no-deps --disable-pip \
+            -r pip-audit-input.txt --format json --output pip-audit.json || status=$?
+          echo "$status" > pip.exit
+          test "$status" -le 1 && test -s pip-audit.json
+      - name: Scan all OS and language findings
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/reports" "$RUNNER_TEMP/scan"
+          docker image save -o "$RUNNER_TEMP/scan/image.tar" ownbooks:scan
+          docker run --rm -v "$RUNNER_TEMP/scan:/scan" \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --scanners vuln --input /scan/image.tar --format json --output /scan/results.json
+          mv "$RUNNER_TEMP/scan/results.json" "$RUNNER_TEMP/reports/trivy.json"
+      - name: Enforce security policy
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          APPROVED_SHA256: ${{ vars.UPSTREAM_EXCEPTIONS_SHA256 }}
+        run: python3 -I .github/security/gate.py "$RUNNER_TEMP/reports" "${{ matrix.target }}"
+      - name: Retain full reports even when blocked
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error

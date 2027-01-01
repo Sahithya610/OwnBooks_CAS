@@ -40,9 +40,20 @@ def get_scraping_database() -> ScrapingDatabase:
         return _database
 
 
-def get_scraping_db() -> Iterator[Session]:
-    with get_scraping_database().sessions() as session:
-        yield session
+def get_scraping_db(*, writer: bool = False) -> Iterator[Session]:
+    if not writer:
+        with get_scraping_database().sessions() as session:
+            yield session
+        return
+
+    # Administrative requests are infrequent. Never put their connections
+    # in the monitoring pool or keep them alive across requests.
+    database = ScrapingDatabase(ScrapingSettings.load_runtime(writer=True))
+    try:
+        with database.sessions() as session:
+            yield session
+    finally:
+        database.engine.dispose()
 
 
 def dispose_scraping_database() -> None:
